@@ -563,24 +563,223 @@ def clear_running_game():
 
 
 def close_running_game():
-    """Cierra el ultimo juego abierto. Se llama con el launcher al frente (el juego queda en segundo plano)."""
+    """Cierra el ultimo juego abierto desde el launcher (queda en segundo plano). -> (ok, mensaje)."""
     info = get_running_game()
     if not info:
-        return False
+        return False, "No hay ningún juego abierto desde el launcher"
     pkg = info[0].split("/", 1)[0]
+    sent = False
+    err = ""
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         Context = autoclass("android.content.Context")
-        am = PythonActivity.mActivity.getSystemService(Context.ACTIVITY_SERVICE)
-        am.killBackgroundProcesses(pkg)
-        # algunos juegos tardan en pasar a segundo plano: segundo intento
-        Clock.schedule_once(lambda dt: am.killBackgroundProcesses(pkg), 1.5)
+        PM = autoclass("android.content.pm.PackageManager")
+        act = PythonActivity.mActivity
+        perm = "android.permission.KILL_BACKGROUND_PROCESSES"
+        if act.checkSelfPermission(perm) == PM.PERMISSION_GRANTED:
+            am = act.getSystemService(Context.ACTIVITY_SERVICE)
+            am.killBackgroundProcesses(pkg)
+            # algunos juegos tardan en pasar a segundo plano: segundo intento
+            Clock.schedule_once(lambda dt: am.killBackgroundProcesses(pkg), 1.5)
+            sent = True
+        else:
+            err = "Falta el permiso KILL_BACKGROUND_PROCESSES en el APK (buildozer.spec)"
     except Exception as e:
+        err = f"Error: {e}"
         print(f"Error cerrando el juego: {e}")
-        return False
-    clear_running_game()
-    return True
+
+    # con root (si el dispositivo lo tiene) se puede forzar el cierre
+    def _root_kill():
+        try:
+            subprocess.run(["su", "-c", f"am force-stop {pkg}"], timeout=4,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    threading.Thread(target=_root_kill, daemon=True).start()
+
+    if sent:
+        clear_running_game()
+        return True, "Juego cerrado"
+    return False, err or "No se pudo cerrar el juego"
+
+
+# ── Mandos: detección automática, tipo y mapeo de botones ───────────────────
+# Ids que entienden las pantallas del launcher (los mismos que ya usaban):
+JOY_CANON = {"a": 0, "b": 1, "x": 2, "y": 3, "lb": 4, "rb": 5, "lt": 6, "rt": 7, "select": 8, "start": 9,
+             "l3": 10, "up": 11, "down": 12, "left": 13, "right": 14, "r3": 15}
+# Sin perfil guardado se usa el mapa de siempre (id crudo -> botón lógico)
+JOY_DEFAULT_RAW = {0: "a", 1: "b", 2: "x", 3: "y", 4: "lb", 5: "rb", 6: "lt", 7: "rt", 8: "select", 9: "start",
+                   10: "l3", 11: "up", 12: "down", 13: "left", 14: "right"}
+CTRL_TYPES = ("xbox", "playstation", "nintendo", "generic")
+CTRL_NAMES = {"xbox": "Xbox", "playstation": "PlayStation", "nintendo": "Nintendo", "generic": "Genérico"}
+CTRL_LABELS = {
+    "xbox": dict(a="A", b="B", x="X", y="Y", lb="LB", rb="RB", lt="LT", rt="RT", select="View", start="Menu", l3="LS", r3="RS"),
+    "playstation": dict(a="Cruz", b="Círc.", x="Cuad.", y="Triáng.", lb="L1", rb="R1", lt="L2", rt="R2",
+                        select="Share", start="Opt.", l3="L3", r3="R3"),
+    "nintendo": dict(a="A", b="B", x="X", y="Y", lb="L", rb="R", lt="ZL", rt="ZR", select="-", start="+", l3="LS", r3="RS"),
+    "generic": dict(a="A", b="B", x="X", y="Y", lb="LB", rb="RB", lt="LT", rt="RT", select="Sel", start="Start", l3="L3", r3="R3"),
+}
+# Posición de los 4 botones frontales (x, y en unidades): 'a' siempre es confirmar
+CTRL_FACE_POS = {
+    "nintendo": {"a": (1, 0), "b": (0, -1), "x": (0, 1), "y": (-1, 0)},
+    "default": {"a": (0, -1), "b": (1, 0), "x": (-1, 0), "y": (0, 1)},
+}
+CTRL_FACE_COL = {
+    "xbox": {"a": (0.20, 0.72, 0.30, 1), "b": (0.90, 0.20, 0.20, 1), "x": (0.15, 0.50, 0.95, 1), "y": (0.95, 0.75, 0.12, 1)},
+    "playstation": {"a": (0.25, 0.50, 0.95, 1), "b": (0.90, 0.25, 0.30, 1), "x": (0.90, 0.45, 0.75, 1), "y": (0.20, 0.75, 0.55, 1)},
+    "nintendo": {k: (0.85, 0.86, 0.90, 1) for k in "abxy"},
+}
+CTRL_FACE_COL["generic"] = CTRL_FACE_COL["xbox"]
+
+_JOY = {"name": "", "key": "default", "auto_type": "generic", "type": "generic", "map": None, "devices": []}
+
+
+def _ctrl_key(name):
+    return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-") or "default"
+
+
+def controller_type_from(name, vendor=0):
+    n = (name or "").lower().strip()
+    if vendor == 0x045E or any(k in n for k in ("xbox", "x-box", "xinput", "microsoft")):
+        return "xbox"
+    if vendor == 0x054C or n == "wireless controller" or any(k in n for k in ("dualshock", "dualsense", "playstation", "ps4", "ps5")):
+        return "playstation"
+    if vendor == 0x057E or any(k in n for k in ("pro controller", "joy-con", "nintendo")):
+        return "nintendo"
+    return "generic"
+
+
+def detect_controllers():
+    """Mandos conectados -> [{'name', 'vendor', 'product'}]. Android: InputDevice; Linux: /proc."""
+    out = []
+    if not IS_PC:
+        try:
+            from jnius import autoclass
+            InputDevice = autoclass("android.view.InputDevice")
+            ids = InputDevice.getDeviceIds()
+            for k in range(len(ids)):
+                d = InputDevice.getDevice(ids[k])
+                if d is None:
+                    continue
+                src = d.getSources()
+                if (src & 0x401) == 0x401 or (src & 0x1000010) == 0x1000010:   # gamepad / joystick
+                    try:
+                        if d.isVirtual():
+                            continue
+                    except Exception:
+                        pass
+                    out.append({"name": str(d.getName()), "vendor": int(d.getVendorId()), "product": int(d.getProductId())})
+        except Exception as e:
+            print(f"Error detectando mandos: {e}")
+    elif platform.system() == "Linux":
+        try:
+            with open("/proc/bus/input/devices", encoding="utf-8", errors="ignore") as f:
+                for blk in f.read().split("\n\n"):
+                    if re.search(r"Handlers=.*\bjs\d", blk):
+                        nm = re.search(r'N: Name="([^"]*)"', blk)
+                        vd = re.search(r"Vendor=([0-9a-fA-F]+)", blk)
+                        pr = re.search(r"Product=([0-9a-fA-F]+)", blk)
+                        out.append({"name": nm.group(1) if nm else "Mando",
+                                    "vendor": int(vd.group(1), 16) if vd else 0,
+                                    "product": int(pr.group(1), 16) if pr else 0})
+        except Exception:
+            pass
+    return out
+
+
+def refresh_controller():
+    """Detecta el mando en uso, elige su tipo y carga su perfil de botones (si hay)."""
+    cfg = _get_app_config()
+    try:
+        devs = detect_controllers()
+    except Exception:
+        devs = []
+    _JOY["devices"] = devs
+    profiles = cfg.get("controller_profiles") or {}
+    dev = next((d for d in devs if _ctrl_key(d["name"]) in profiles), None) or (devs[0] if devs else None)
+    if dev:
+        key, name = _ctrl_key(dev["name"]), dev["name"]
+        auto = controller_type_from(dev["name"], dev.get("vendor", 0))
+    else:
+        key, name, auto = "default", "", "generic"
+    over = (cfg.get("controller_types") or {}).get(key)
+    _JOY.update(name=name, key=key, auto_type=auto, type=over if over in CTRL_TYPES else auto)
+    prof = profiles.get(key)
+    mp = None
+    if prof and prof.get("map"):
+        mp = {str(r): lg for r, lg in prof["map"].items() if lg in JOY_CANON}
+    _JOY["map"] = mp
+    return dev
+
+
+def poll_controller():
+    """Cada tanto mira si se conectó/desconectó un mando y vuelve a configurar solo."""
+    before = (tuple(d["name"] for d in _JOY.get("devices", [])), _JOY["key"])
+    try:
+        names = tuple(d["name"] for d in detect_controllers())
+    except Exception:
+        return
+    if names != before[0]:
+        refresh_controller()
+
+
+def joy_logical(raw):
+    """Id crudo del mando -> nombre lógico ('a', 'start', ...) o None si no está asignado."""
+    mp = _JOY.get("map")
+    if mp is not None:
+        return mp.get(str(raw))
+    return JOY_DEFAULT_RAW.get(raw)
+
+
+def joy_canon(raw):
+    """Id crudo -> id que entienden las pantallas. Sin perfil no cambia nada; con perfil, lo no asignado se ignora."""
+    mp = _JOY.get("map")
+    if mp is None:
+        return raw
+    lg = mp.get(str(raw))
+    return JOY_CANON[lg] if lg else -1
+
+
+def _save_ctrl_cfg():
+    app = App.get_running_app()
+    if app:
+        app.save_config()
+    refresh_controller()
+
+
+def save_controller_profile(mapping):
+    app = App.get_running_app()
+    if not app:
+        return
+    profs = dict(app.config_data.get("controller_profiles") or {})
+    profs[_JOY["key"]] = {"name": _JOY["name"], "map": {str(k): v for k, v in mapping.items()}}
+    app.config_data["controller_profiles"] = profs
+    _save_ctrl_cfg()
+
+
+def reset_controller_profile():
+    app = App.get_running_app()
+    if not app:
+        return
+    profs = dict(app.config_data.get("controller_profiles") or {})
+    profs.pop(_JOY["key"], None)
+    app.config_data["controller_profiles"] = profs
+    _save_ctrl_cfg()
+
+
+def set_controller_type(t):
+    """t en CTRL_TYPES, o 'auto' para volver a la detección automática."""
+    app = App.get_running_app()
+    if not app:
+        return
+    types = dict(app.config_data.get("controller_types") or {})
+    if t in CTRL_TYPES:
+        types[_JOY["key"]] = t
+    else:
+        types.pop(_JOY["key"], None)
+    app.config_data["controller_types"] = types
+    _save_ctrl_cfg()
 
 
 def pick_xmb_background(on_done):
@@ -1654,7 +1853,7 @@ class CloseGameDialogMixin:
                          background_down="", color=(1, 1, 1, 1))
         b_cancel = Button(text="Cancelar", font_size=dp(16), bold=True, background_normal="",
                           background_down="", color=(1, 1, 1, 1))
-        b_close.bind(on_release=lambda *a: self._dlg_confirm())
+        b_close.bind(on_release=lambda *a: self._dlg_press_close())
         b_cancel.bind(on_release=lambda *a: self._close_dialog())
         row.add_widget(b_close)
         row.add_widget(b_cancel)
@@ -1662,6 +1861,9 @@ class CloseGameDialogMixin:
 
         dlg.add_widget(panel)
         self._dlg = dlg
+        self._dlg_nm = nm
+        self._dlg_row = row
+        self._dlg_busy = False
         self._dlg_btns = [b_close, b_cancel]
         self._dlg_sel = 1   # por defecto "Cancelar": un toque de mas no cierra el juego
         self._dlg_paint()
@@ -1684,14 +1886,37 @@ class CloseGameDialogMixin:
         self._dlg = None
         self._dlg_btns = []
 
+    def _dlg_press_close(self):
+        """Toque en 'Cerrar juego': cierra siempre (antes dependía de qué botón estaba resaltado)."""
+        self._dlg_sel = 0
+        self._do_close_game()
+
     def _dlg_confirm(self):
-        if self._dlg_sel != 0:
+        """Botón A del mando: ejecuta el botón resaltado."""
+        if getattr(self, "_dlg_busy", False) or self._dlg_sel != 0:
             self._close_dialog()
             return
-        self._close_dialog()
+        self._do_close_game()
+
+    def _do_close_game(self):
+        if getattr(self, "_dlg_busy", False):
+            return
+        self._dlg_busy = True
         play_sound("Turn Off.wav")
-        close_running_game()
+        ok, msg = close_running_game()
+        dlg = self._dlg
+        if dlg is None:
+            self._refresh_hints()
+            return
+        try:
+            self._dlg_nm.text = msg
+            self._dlg_nm.color = (0.45, 1.0, 0.55, 1) if ok else (1.0, 0.5, 0.5, 1)
+            self._dlg_row.disabled = True
+            self._dlg_row.opacity = 0
+        except Exception:
+            pass
         self._refresh_hints()
+        Clock.schedule_once(lambda dt: self._close_dialog() if self._dlg is dlg else None, 2.0 if ok else 6.0)
 
     def _dlg_move(self, delta):
         self._dlg_sel = max(0, min(1, self._dlg_sel + delta))
@@ -2279,6 +2504,7 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "home":
             return
         if self._dlg is not None:
@@ -3252,6 +3478,7 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "xmb":
             return
         if self._dlg is not None:
@@ -4178,6 +4405,7 @@ class _GridScreen(Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
         if not self._active():
             return
         kind = {0: "ok", 1: "back", 3: "y", 4: "lb", 5: "rb", 11: "up", 12: "down", 13: "left", 14: "right"}.get(buttonid)
@@ -4934,6 +5162,7 @@ class ImportAppsScreen(Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "import_apps":
             return
         if buttonid == 0:
@@ -5458,6 +5687,7 @@ class SettingsScreen(Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "settings":
             return
         if buttonid == 1:
@@ -5558,13 +5788,12 @@ class ControllerTestScreen(Screen):
         1073741945: "l3",   1073741946: "r3",
     }
 
-    _JOY_BTN = {
-        0: "a", 1: "b", 2: "x", 3: "y",
-        4: "lb", 5: "rb", 6: "lt", 7: "rt",
-        8: "select", 9: "start",
-        10: "l3", 11: "r3",
-        12: "up", 13: "down", 14: "left", 15: "right",
-    }
+    WIZ_STEPS = ["a", "b", "x", "y", "lb", "rb", "lt", "rt", "select", "start", "l3", "r3",
+                 "up", "down", "left", "right"]
+    WIZ_HELP = {"a": "confirmar", "b": "volver", "y": "importar apps", "lb": "pestaña anterior",
+                "rb": "pestaña siguiente", "start": "cerrar juego"}
+    DIR_NAMES = {"up": "Arriba", "down": "Abajo", "left": "Izquierda", "right": "Derecha"}
+    WIZ_TIMEOUT = 10
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -5573,6 +5802,10 @@ class ControllerTestScreen(Screen):
         self._last_pressed = "Ninguno"
         self._ls = [0.0, 0.0]
         self._rs = [0.0, 0.0]
+        self._wiz = False
+        self._wiz_i = 0
+        self._wiz_map = {}
+        self._poll_ev = None
         self._build()
 
         Window.bind(on_key_down=self._kdown, on_key_up=self._kup)
@@ -5592,9 +5825,132 @@ class ControllerTestScreen(Screen):
         self._ls = [0.0, 0.0]
         self._rs = [0.0, 0.0]
         self._last_pressed = "Ninguno"
-        self._status.text = "Presiona cualquier botón o mueve los sticks"
+        refresh_controller()
+        self._wiz_stop(silent=True)
+        self._refresh_ui()
+        self._status.text = "Presioná cualquier botón o mové los sticks"
         self._status.color = TEXT_MAIN
+        Clock.unschedule(self._poll)
+        self._poll_ev = Clock.schedule_interval(self._poll, 3)
+
+    def on_leave(self):
+        Clock.unschedule(self._poll)
+        self._wiz_stop(silent=True)
+
+    # ── mando detectado / tipo ────────────────────────────────────────────
+    def _poll(self, dt):
+        before = (_JOY["name"], _JOY["type"])
+        refresh_controller()
+        if before != (_JOY["name"], _JOY["type"]):
+            self._refresh_ui()
+
+    def _label_of(self, key):
+        return CTRL_LABELS.get(_JOY["type"], CTRL_LABELS["generic"]).get(key) or self.DIR_NAMES.get(key) or key.upper()
+
+    def _refresh_ui(self):
+        for key, lbl in self._btn_labels.items():
+            lbl.text = self._label_of(key)
+            lbl.font_size = dp(9) if len(lbl.text) > 4 else dp(12)
+        over = ((_get_app_config().get("controller_types") or {}).get(_JOY["key"]))
+        kind = CTRL_NAMES[_JOY["type"]] + ("" if over not in CTRL_TYPES else " (manual)")
+        self._btn_type.text = "Tipo: " + (kind if _JOY["name"] or over in CTRL_TYPES else "Auto")
+        prof = "personalizados" if _JOY.get("map") is not None else "predeterminados"
+        nm = _JOY["name"] or "ninguno detectado"
+        self._hint.text = f"Mando: {nm}  ·  {kind}  ·  Botones {prof}  ·  ESC / B para volver"
         self._redraw_pad()
+
+    def _cycle_type(self):
+        play_sound("Enter & Back.wav")
+        order = ["auto"] + list(CTRL_TYPES)
+        cur = (_get_app_config().get("controller_types") or {}).get(_JOY["key"], "auto")
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+        set_controller_type(nxt)
+        self._refresh_ui()
+
+    def _detect(self):
+        play_sound("Enter & Back.wav")
+        dev = refresh_controller()
+        self._refresh_ui()
+        if dev:
+            self._status.text = f"Detectado: {dev['name']}  →  {CTRL_NAMES[_JOY['type']]}"
+            self._status.color = SEL_CYAN
+        else:
+            self._status.text = "No se detectó ningún mando. Conectalo y tocá Detectar (o presioná un botón)"
+            self._status.color = TEXT_MAIN
+
+    def _reset_profile(self):
+        play_sound("Enter & Back.wav")
+        reset_controller_profile()
+        self._refresh_ui()
+        self._status.text = "Botones restablecidos a los predeterminados"
+        self._status.color = TEXT_MAIN
+
+    # ── asistente: asignar botones ────────────────────────────────────────
+    def _wiz_toggle(self):
+        if self._wiz:
+            self._wiz_stop()
+        else:
+            self._wiz_start()
+
+    def _wiz_start(self):
+        play_sound("Enter & Back.wav")
+        refresh_controller()
+        self._wiz = True
+        self._wiz_i = 0
+        self._wiz_map = {}
+        self._btn_wiz.text = "Cancelar"
+        self._refresh_ui()
+        self._wiz_prompt()
+
+    def _wiz_prompt(self):
+        step = self.WIZ_STEPS[self._wiz_i]
+        extra = self.WIZ_HELP.get(step)
+        self._status.text = (f"Asignar {self._wiz_i + 1}/{len(self.WIZ_STEPS)}:  presioná  {self._label_of(step)}"
+                             + (f"  ({extra})" if extra else "") + f"   · se salta en {self.WIZ_TIMEOUT}s")
+        self._status.color = SEL_CYAN
+        Clock.unschedule(self._wiz_timeout)
+        Clock.schedule_once(self._wiz_timeout, self.WIZ_TIMEOUT)
+
+    def _wiz_timeout(self, dt):
+        if self._wiz:
+            self._wiz_advance()
+
+    def _wiz_advance(self):
+        Clock.unschedule(self._wiz_timeout)
+        self._wiz_i += 1
+        if self._wiz_i >= len(self.WIZ_STEPS):
+            self._wiz_finish()
+        else:
+            self._wiz_prompt()
+
+    def _wiz_finish(self):
+        self._wiz = False
+        self._btn_wiz.text = "Asignar botones"
+        if self._wiz_map:
+            save_controller_profile(self._wiz_map)
+            self._status.text = f"Listo: {len(self._wiz_map)} botones guardados para este mando"
+            play_sound("Controller.wav")
+        else:
+            self._status.text = "No se asignó ningún botón (no se guardó nada)"
+        self._status.color = TEXT_MAIN
+        self._refresh_ui()
+
+    def _wiz_stop(self, silent=False):
+        Clock.unschedule(self._wiz_timeout)
+        if self._wiz:
+            self._wiz = False
+            if not silent:
+                self._status.text = "Asignación cancelada"
+                self._status.color = TEXT_MAIN
+        self._btn_wiz.text = "Asignar botones"
+
+    def _wiz_input(self, raw):
+        step = self.WIZ_STEPS[self._wiz_i]
+        if raw in self._wiz_map:
+            self._status.text = f"El botón #{raw} ya está asignado a {self._label_of(self._wiz_map[raw])}. Probá con otro"
+            return
+        self._wiz_map[raw] = step
+        self._wiz_advance()
 
     def _build(self):
         root = FloatLayout()
@@ -5609,11 +5965,12 @@ class ControllerTestScreen(Screen):
             orientation="horizontal",
             size_hint=(1, None),
             height=dp(56),
+            spacing=dp(6),
             padding=[dp(28), dp(10)],
             pos_hint={"top": 1},
         )
         self._title = Label(
-            text="Probar dispositivos de control",
+            text="Mandos",
             font_size=dp(19),
             bold=True,
             color=TEXT_MAIN,
@@ -5623,10 +5980,22 @@ class ControllerTestScreen(Screen):
         self._title.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         topbar.add_widget(self._title)
 
+        def _mk(text, width, cb):
+            b = Button(text=text, size_hint=(None, 1), width=dp(width), background_normal="",
+                       background_color=(0.30, 0.32, 0.40, 1), color=WHITE, bold=True, font_size=dp(12))
+            b.bind(on_release=lambda *a: cb())
+            topbar.add_widget(b)
+            return b
+
+        _mk("Detectar", 86, self._detect)
+        self._btn_wiz = _mk("Asignar botones", 128, self._wiz_toggle)
+        self._btn_type = _mk("Tipo: Auto", 140, self._cycle_type)
+        _mk("Restablecer", 100, self._reset_profile)
+
         btn_back = Button(
             text="Volver",
             size_hint=(None, 1),
-            width=dp(120),
+            width=dp(90),
             background_normal="",
             background_color=SEL_CYAN,
             color=WHITE,
@@ -5653,20 +6022,19 @@ class ControllerTestScreen(Screen):
         self._pad.bind(pos=self._redraw_pad, size=self._redraw_pad)
         root.add_widget(self._pad)
 
-        labels_cfg = ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "-", "+"]
-        for name in labels_cfg:
+        for key in ["a", "b", "x", "y", "lb", "rb", "lt", "rt", "select", "start"]:
             lbl = Label(
-                text=name,
+                text=key.upper(),
                 font_size=dp(12),
                 bold=True,
                 color=WHITE,
                 halign="center",
                 valign="middle",
                 size_hint=(None, None),
-                size=(dp(36), dp(36)),
+                size=(dp(50), dp(30)),
             )
             root.add_widget(lbl)
-            self._btn_labels[name.lower()] = lbl
+            self._btn_labels[key] = lbl
 
         self._stick_info = Label(
             text="Stick Izq: (0.00, 0.00)    |    Stick Der: (0.00, 0.00)",
@@ -5681,14 +6049,16 @@ class ControllerTestScreen(Screen):
         root.add_widget(self._stick_info)
 
         self._hint = Label(
-            text="Toca 'Volver' o mantén ESC / B para regresar al menú",
+            text="",
             font_size=dp(12),
             color=TEXT_SUB,
             halign="center",
+            shorten=True,
             size_hint=(1, None),
             height=dp(22),
             pos_hint={"center_x": 0.5, "y": 0.025},
         )
+        self._hint.bind(size=lambda inst, val: setattr(inst, "text_size", (val[0], None)))
         root.add_widget(self._hint)
 
         self.add_widget(root)
@@ -5732,7 +6102,7 @@ class ControllerTestScreen(Screen):
                     size=(body_w * 0.18, unit * 0.14),
                     radius=[dp(10), dp(10), 0, 0],
                 )
-                self._pos_label("zl" if key == "lt" else "zr", gx + body_w * 0.09, by + body_h * 1.03, active)
+                self._pos_label(key, gx + body_w * 0.09, by + body_h * 1.03, active)
 
             for key, gx in [("lb", bx + body_w * 0.08), ("rb", bx + body_w * 0.70)]:
                 active = key in self._pressed
@@ -5742,7 +6112,7 @@ class ControllerTestScreen(Screen):
                     size=(body_w * 0.22, unit * 0.12),
                     radius=[dp(8)],
                 )
-                self._pos_label("l" if key == "lb" else "r", gx + body_w * 0.11, by + body_h * 0.94, active)
+                self._pos_label(key, gx + body_w * 0.11, by + body_h * 0.94, active)
 
             Color(*c_grip)
             Ellipse(pos=(bx + body_w * 0.02, by - unit * 0.14), size=(unit * 0.62, unit * 0.78))
@@ -5760,7 +6130,7 @@ class ControllerTestScreen(Screen):
                 radius=[dp(12)],
             )
 
-            for key, sx, lbl_k in [("select", cx - unit * 0.18, "-"), ("start", cx + unit * 0.18, "+")]:
+            for key, sx, lbl_k in [("select", cx - unit * 0.18, "select"), ("start", cx + unit * 0.18, "start")]:
                 active = key in self._pressed
                 sy = by + body_h * 0.72
                 r_btn = unit * 0.055
@@ -5792,17 +6162,15 @@ class ControllerTestScreen(Screen):
 
             ab_cx = bx + body_w * 0.78
             ab_cy = by + body_h * 0.60
-            dist = unit * 0.165
-            r_face = unit * 0.078
-            face_btns = [
-                ("x", ab_cx, ab_cy + dist, (0.08, 0.58, 0.95, 1)),
-                ("b", ab_cx, ab_cy - dist, (0.95, 0.62, 0.08, 1)),
-                ("y", ab_cx - dist, ab_cy, (0.12, 0.80, 0.32, 1)),
-                ("a", ab_cx + dist, ab_cy, (0.92, 0.14, 0.20, 1)),
-            ]
-            for f_key, fx, fy, active_col in face_btns:
+            dist = unit * 0.19
+            r_face = unit * 0.092
+            fpos = CTRL_FACE_POS["nintendo"] if _JOY["type"] == "nintendo" else CTRL_FACE_POS["default"]
+            fcol = CTRL_FACE_COL.get(_JOY["type"], CTRL_FACE_COL["xbox"])
+            for f_key in ("a", "b", "x", "y"):
+                fx = ab_cx + fpos[f_key][0] * dist
+                fy = ab_cy + fpos[f_key][1] * dist
                 active = f_key in self._pressed
-                Color(*(active_col if active else c_idle))
+                Color(*(fcol[f_key] if active else c_idle))
                 Ellipse(pos=(fx - r_face, fy - r_face), size=(r_face * 2, r_face * 2))
                 Color(*c_border)
                 Line(circle=(fx, fy, r_face), width=dp(1.2))
@@ -5837,12 +6205,16 @@ class ControllerTestScreen(Screen):
         lbl.center_y = y
         lbl.color = WHITE if active else (0.78, 0.80, 0.85, 1)
 
-    def _press(self, name):
+    def _press(self, name, raw=None):
         if not name:
+            if raw is not None:
+                self._status.text = f"Botón #{raw}: sin asignar (usá 'Asignar botones')"
+                self._status.color = TEXT_MAIN
             return
         self._pressed.add(name)
-        self._last_pressed = name.upper()
-        self._status.text = f"Botón presionado: {self._last_pressed}"
+        self._last_pressed = self._label_of(name)
+        tag = f"  (#{raw})" if raw is not None else ""
+        self._status.text = f"Botón presionado: {self._last_pressed}{tag}"
         self._status.color = SEL_CYAN
         self._redraw_pad()
 
@@ -5858,8 +6230,13 @@ class ControllerTestScreen(Screen):
     def _kdown(self, window, key, scancode, codepoint, modifier):
         if self.manager and self.manager.current != "controller_test":
             return False
-        if key == 27 and "b" not in self._pressed:
-            Clock.schedule_once(lambda dt: self._go_back(), 0.05)
+        if key == 27:
+            if self._wiz:
+                self._wiz_stop()
+            elif "b" not in self._pressed:
+                Clock.schedule_once(lambda dt: self._go_back(), 0.05)
+            return True
+        if self._wiz:
             return True
         self._press(self.KEYMAP.get(key))
         return True
@@ -5873,17 +6250,24 @@ class ControllerTestScreen(Screen):
     def _joy_down(self, window, stickid, buttonid):
         if self.manager and self.manager.current != "controller_test":
             return
-        self._press(self._JOY_BTN.get(buttonid))
+        if self._wiz:
+            self._wiz_input(buttonid)
+            return
+        self._press(joy_logical(buttonid), buttonid)
 
     def _joy_up(self, window, stickid, buttonid):
         if self.manager and self.manager.current != "controller_test":
             return
-        self._release(self._JOY_BTN.get(buttonid))
+        self._release(joy_logical(buttonid))
 
     def _joy_hat(self, window, stickid, hatid, value):
         if self.manager and self.manager.current != "controller_test":
             return
         x, y = value
+        if self._wiz:
+            if self.WIZ_STEPS[self._wiz_i] in ("up", "down", "left", "right") and (x or y):
+                self._wiz_advance()      # la cruceta ya llega como "hat": no hace falta asignarla
+            return
         for btn, cond in [("left", x < 0), ("right", x > 0), ("up", y > 0), ("down", y < 0)]:
             if cond:
                 self._press(btn)
@@ -5896,6 +6280,11 @@ class ControllerTestScreen(Screen):
         norm = max(-1.0, min(1.0, value / 32768.0 if abs(value) > 1.5 else float(value)))
         if abs(norm) < 0.08:
             norm = 0.0
+
+        if self._wiz:
+            if axisid in (4, 5) and norm > 0.45 and self.WIZ_STEPS[self._wiz_i] in ("lt", "rt"):
+                self._wiz_advance()      # los gatillos analógicos ya funcionan como eje
+            return
 
         if axisid == 0:
             self._ls[0] = norm
@@ -5947,6 +6336,8 @@ class SwitchLauncherApp(App):
             "xmb_waves": True,
             "xmb_bg": "",
             "tile_scale": 0.0,
+            "controller_profiles": {},
+            "controller_types": {},
         }
         try:
             with open(self._config_path(), "r", encoding="utf-8") as f:
@@ -5985,6 +6376,19 @@ class SwitchLauncherApp(App):
                 return False
         if action == "quit":
             try:
+                if not IS_PC:
+                    stop_overlay()
+                    try:
+                        from jnius import autoclass
+                        act = autoclass("org.kivy.android.PythonActivity").mActivity
+                        try:
+                            act.finishAndRemoveTask()
+                        except Exception:
+                            act.finish()
+                        Process = autoclass("android.os.Process")
+                        Clock.schedule_once(lambda dt: Process.killProcess(Process.myPid()), 0.6)
+                    except Exception as e:
+                        print(f"Error cerrando la app: {e}")
                 self.stop()
                 return True
             except Exception:
@@ -6059,6 +6463,8 @@ class SwitchLauncherApp(App):
     def build(self):
         self.load_config()
         apply_theme_from_config()
+        refresh_controller()
+        Clock.schedule_interval(lambda dt: poll_controller(), 5)
         sm = ScreenManager(transition=FadeTransition(duration=0.28))
         sm.add_widget(BootScreen(name="boot"))
         sm.add_widget(HomeScreen(name="home"))
