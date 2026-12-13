@@ -117,21 +117,38 @@ def is_pc_mode():
     return IS_PC
 
 
+LAUNCHER_THEMES = ("switch", "xmb", "ps5")
+LAUNCHER_THEME_NAMES = {"switch": "Switch", "xmb": "XMB", "ps5": "PS5"}
+
+
 def home_screen_name():
-    """Pantalla principal activa segun el tema del launcher ('home' = Switch, 'xmb' = XMB)."""
+    """Pantalla principal activa segun el tema del launcher ('home' = Switch, 'xmb' = XMB, 'ps5' = PS5)."""
     try:
         app = App.get_running_app()
-        if (_get_app_config().get("launcher_theme") == "xmb" and app and app.root
-                and app.root.has_screen("xmb")):
-            return "xmb"
+        theme = _get_app_config().get("launcher_theme")
+        if theme in ("xmb", "ps5") and app and app.root and app.root.has_screen(theme):
+            return theme
     except Exception:
         pass
     return "home"
 
 
+def set_launcher_theme(manager, theme):
+    """Guarda el tema y crea su pantalla si todavía no existe."""
+    app = App.get_running_app()
+    if not app or theme not in LAUNCHER_THEMES:
+        return
+    app.config_data["launcher_theme"] = theme
+    app.save_config()
+    if manager and theme == "xmb" and not manager.has_screen("xmb"):
+        manager.add_widget(XmbScreen(name="xmb"))
+    if manager and theme == "ps5" and not manager.has_screen("ps5"):
+        manager.add_widget(Ps5Screen(name="ps5"))
+
+
 def reload_home_screens(manager, select_first=False):
     """Refresca la lista de juegos en las pantallas principales que existan."""
-    for name in ("home", "xmb"):
+    for name in ("home", "xmb", "ps5"):
         try:
             if manager and manager.has_screen(name):
                 scr = manager.get_screen(name)
@@ -2119,8 +2136,9 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         app.save_config()
         self._update_games()
         try:
-            if self.manager and self.manager.has_screen("xmb"):
-                self.manager.get_screen("xmb").refresh_subtitles()
+            for nm in ("xmb", "ps5"):
+                if self.manager and self.manager.has_screen(nm):
+                    self.manager.get_screen(nm).refresh_subtitles()
         except Exception:
             pass
 
@@ -3609,6 +3627,719 @@ class XmbScreen(CloseGameDialogMixin, Screen):
 
     def on_leave(self):
         self._stop_anim()
+
+
+
+# ── Tema PS5 ─────────────────────────────────────────────────────────────────
+PS5_TOP = (0.020, 0.075, 0.175, 1)
+PS5_BOT = (0.000, 0.015, 0.060, 1)
+PS5_INK = (0.04, 0.06, 0.13, 1)       # texto oscuro sobre el boton blanco
+
+
+class Ps5Screen(CloseGameDialogMixin, Screen):
+    """Pantalla principal con el estilo de la PS5: pestañas arriba, fila de juegos con el elegido
+    más grande y recuadro blanco, título + botón Jugar debajo y fondo con el arte del juego."""
+
+    pos_f = NumericProperty(0.0)     # índice (con decimales) del juego elegido
+    bd_a = NumericProperty(1.0)      # fundido del fondo al cambiar de juego
+    TABS = ("Juegos", "Multimedia")
+    TOP_KEYS = ("tab0", "tab1", "search", "settings", "power")
+    _game_items = XmbScreen._game_items
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._root = None
+        self._stage = None
+        self._dlg = None
+        self._dlg_sel = 1
+        self._dlg_btns = []
+        self._tab = 0
+        self._focus = "row"          # "row" = fila de juegos, "top" = barra de arriba
+        self._top_sel = 0
+        self._lists = [[], []]
+        self._sel = [0, 0]
+        self._stick_cooldown = 0.0
+        self._clock_ev = None
+        self._bd_prev = None
+        self._bd_cur = None
+        self._hit = []
+        self._grad_tex = _xmb_gradient_texture(PS5_TOP, PS5_BOT)
+        self._build()
+        Window.bind(on_key_down=self._key)
+        Window.bind(on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat, on_joy_axis=self._joy_axis)
+        Window.bind(size=lambda *a: self._on_resize())
+        self.bind(pos_f=lambda *a: self._redraw(), bd_a=lambda *a: self._redraw())
+
+    # ── construccion ─────────────────────────────────────────────────────
+    def _mk(self, color=(1, 1, 1, 1), bold=False, halign="left"):
+        lbl = Label(text="", color=color, bold=bold, size_hint=(None, None), halign=halign,
+                    valign="middle", shorten=True, shorten_from="right")
+        self._layer.add_widget(lbl)
+        return lbl
+
+    def _build(self):
+        self._root = FloatLayout()
+        self.add_widget(self._root)
+        self._stage = Widget(size_hint=(1, 1))
+        self._root.add_widget(self._stage)
+        self._layer = FloatLayout(size_hint=(1, 1))
+        self._root.add_widget(self._layer)
+        self._tab_lbls = [self._mk(bold=True), self._mk(bold=True)]
+        for i, l in enumerate(self._tab_lbls):
+            l.text = self.TABS[i]
+        self._clock = self._mk(halign="right", bold=True)
+        self._title = self._mk(bold=True)
+        self._sub = self._mk(color=(1, 1, 1, 0.72))
+        self._play = self._mk(color=PS5_INK, bold=True)
+        self._card_h = self._mk(color=(1, 1, 1, 0.62), bold=True)
+        self._card_v = self._mk(bold=True)
+        self._hints = self._mk(color=(1, 1, 1, 0.70), halign="right")
+
+    # ── contenido ────────────────────────────────────────────────────────
+    def _media_items(self):
+        def pkg_item(name, sub, pkg):
+            return {"name": name, "sub": sub, "pkg": pkg if not is_pc_mode() else None, "xmb_glyph": "photo",
+                    "fn": lambda: (play_sound("Error.wav") if is_pc_mode()
+                                   else launch({"name": name, "pkg": pkg, "icon": "android_app"}))}
+        return [
+            {"name": "Capturas", "sub": "Capturas de pantalla", "xmb_glyph": "photo",
+             "fn": lambda: self._open_screen("captures")},
+            pkg_item("Galería", "Fotos del teléfono", "com.google.android.apps.photos"),
+            {"name": "eShop", "sub": "Ports de PC a Android", "xmb_glyph": "store",
+             "fn": lambda: self._open_screen("eshop")},
+            {"name": "Todas las apps", "sub": "Cajón de aplicaciones", "xmb_glyph": "app",
+             "fn": lambda: self._open_screen("app_drawer")},
+            {"name": "Probar mando", "sub": "Botones y sticks", "xmb_glyph": "pad",
+             "fn": lambda: launch({"action": "controller_test"})},
+            {"name": "Importar apps", "sub": "Elegí qué apps aparecen en Juegos", "xmb_glyph": "import",
+             "fn": lambda: launch({"action": "import_apps"})},
+            {"name": "Cambiar tema", "sub": "Switch · XMB · PS5", "xmb_glyph": "theme",
+             "fn": lambda: self._next_theme()},
+        ]
+
+    def _rebuild_lists(self):
+        self._lists = [self._game_items(), self._media_items()]
+        for t in (0, 1):
+            self._sel[t] = max(0, min(self._sel[t], max(0, len(self._lists[t]) - 1)))
+        self.pos_f = float(self._sel[self._tab])
+        self._bd_prev = None
+        self._bd_cur = self._backdrop_for(self._cur_item())
+        self.bd_a = 1.0
+        self._redraw()
+
+    def reload_games(self, select_first=False):
+        """Compatibilidad con HomeScreen: refresca la lista de Juegos."""
+        self._lists[0] = self._game_items()
+        if select_first:
+            self._sel[0] = 0
+        self._sel[0] = max(0, min(self._sel[0], max(0, len(self._lists[0]) - 1)))
+        if self._tab == 0:
+            self.pos_f = float(self._sel[0])
+            self._bd_cur = self._backdrop_for(self._cur_item())
+        self._redraw()
+
+    def refresh_subtitles(self):
+        self.reload_games()
+
+    def _items(self):
+        return self._lists[self._tab]
+
+    def _cur_item(self):
+        items = self._items()
+        return items[self._sel[self._tab]] if items else None
+
+    def _backdrop_for(self, item):
+        if not item:
+            return None
+        tex = None
+        if item.get("pkg") and not is_pc_mode():
+            tex = _android_package_texture(item["pkg"])
+        return tex if tex is not None else _cover_gradient(item.get("name", ""))
+
+    # ── geometria ────────────────────────────────────────────────────────
+    def _g(self):
+        W, H = Window.size
+        x = max(W * 0.07, H * 0.10)
+        pw, ph = H * 0.26, H * 0.070
+        return {"W": W, "H": H, "S": H * 0.165, "SS": H * 0.30, "gap": H * 0.018,
+                "x": x, "y": H * 0.50, "top": H * 0.915, "pw": pw, "ph": ph,
+                "card_x": x + pw + ph + H * 0.02 + H * 0.045}
+
+    def _size_of(self, i, g):
+        w = max(0.0, 1.0 - abs(i - self.pos_f))
+        return g["S"] + (g["SS"] - g["S"]) * w
+
+    def _tile_positions(self, g, n):
+        """x de cada ficha visible a partir del índice animado pos_f (la elegida queda fija a la izquierda)."""
+        i0 = int(math.floor(self.pos_f))
+        f = self.pos_f - i0
+        xs = {i0: g["x"] - f * (g["S"] + g["gap"])}
+        i = i0
+        while i < i0 + 12 and xs[i] < g["W"]:
+            xs[i + 1] = xs[i] + self._size_of(i, g) + g["gap"]
+            i += 1
+        i = i0
+        while i > i0 - 6:
+            xs[i - 1] = xs[i] - g["gap"] - self._size_of(i - 1, g)
+            i -= 1
+        return xs
+
+    # ── dibujo ───────────────────────────────────────────────────────────
+    def _redraw(self, *a):
+        if self._stage is None:
+            return
+        g = self._g()
+        W, H = g["W"], g["H"]
+        c = self._stage.canvas
+        c.clear()
+        self._hit = []
+        items = self._items()
+        self._layout_labels(g, items)      # primero los textos (se miden), después el dibujo que depende de ellos
+        with c:
+            self._draw_backdrop(c, g)
+            self._draw_top(c, g)
+            if items:
+                self._draw_row(c, g, items)
+                self._draw_selected(c, g, items)
+
+    def _draw_backdrop(self, c, g):
+        W, H = g["W"], g["H"]
+        Color(1, 1, 1, 1)
+        Rectangle(texture=self._grad_tex, pos=(0, 0), size=(W, H))
+        # arte del juego elegido, agrandado (se ve borroso) y con el borde izquierdo desvanecido
+        N = 22
+        for tex, a in ((self._bd_prev, 1.0 - self.bd_a), (self._bd_cur, self.bd_a)):
+            if tex is None or a <= 0.01:
+                continue
+            s_ = W * 0.92
+            left = W * 0.64 - s_ / 2
+            top_y = H * 0.60 - s_ / 2
+            for k in range(N):
+                u0, u1 = k / float(N), (k + 1) / float(N)
+                Color(0.80, 0.84, 0.95, 0.60 * a * min(1.0, (k + 0.5) / (N * 0.55)))
+                Rectangle(texture=tex, pos=(left + s_ * u0, top_y), size=(s_ / N, s_),
+                          tex_coords=(u0, 0, u1, 0, u1, 1, u0, 1))
+        # sombras para que se lea el texto: izquierda, abajo y arriba
+        n = 28
+        lw = W * 0.66
+        for k in range(n):
+            Color(0, 0.01, 0.04, 0.80 * (1.0 - k / float(n)) ** 1.7)
+            Rectangle(pos=(lw * k / n, 0), size=(lw / n, H))
+        bh = H * 0.46
+        for k in range(n):
+            Color(0, 0.01, 0.04, 0.78 * (1.0 - k / float(n)) ** 1.6)
+            Rectangle(pos=(0, bh * k / n), size=(W, bh / n))
+        th = H * 0.20
+        for k in range(16):
+            Color(0, 0.01, 0.04, 0.55 * (1.0 - k / 16.0) ** 1.5)
+            Rectangle(pos=(0, H - th * (k + 1) / 16.0), size=(W, th / 16.0))
+
+    def _top_centers(self, g):
+        """Centro y radio de cada elemento de la barra de arriba (pestañas e iconos)."""
+        H, W = g["H"], g["W"]
+        cy = g["top"]
+        r = H * 0.036
+        out = {}
+        clk_w = self._clock.texture_size[0] or H * 0.12
+        x = W - H * 0.06 - clk_w - H * 0.026
+        bat_w = H * 0.05
+        out["bat"] = (x - bat_w, cy, bat_w)
+        x = x - bat_w - H * 0.04
+        out["avatar"] = (x - r, cy, r)
+        x = x - 2 * r - H * 0.035
+        for key in ("power", "settings", "search"):
+            out[key] = (x - r, cy, r)
+            x = x - 2 * r - H * 0.035
+        return out
+
+    def _draw_top(self, c, g):
+        W, H = g["W"], g["H"]
+        cy = g["top"]
+        pos = self._top_centers(g)
+        focus_top = (self._focus == "top")
+        # pestañas (los textos son Labels; acá van el subrayado y el resalte)
+        for i, l in enumerate(self._tab_lbls):
+            tw, th = l.texture_size if l.texture_size[0] else (H * 0.12, H * 0.04)
+            tx = l.x
+            if focus_top and self._top_sel == i:
+                Color(1, 1, 1, 0.16)
+                RoundedRectangle(pos=(tx - H * 0.02, cy - H * 0.034), size=(tw + H * 0.04, H * 0.068), radius=[H * 0.034])
+            if i == self._tab:
+                Color(1, 1, 1, 0.95)
+                Rectangle(pos=(tx, cy - H * 0.048), size=(tw, max(2.0, H * 0.005)))
+            self._hit.append((tx - H * 0.02, cy - H * 0.04, tw + H * 0.04, H * 0.08, lambda i=i: self._top_tap(i)))
+        # iconos de la derecha
+        for idx, key in ((2, "search"), (3, "settings"), (4, "power")):
+            ix, iy, r = pos[key]
+            if focus_top and self._top_sel == idx:
+                Color(1, 1, 1, 0.20)
+                Ellipse(pos=(ix - r * 1.25, iy - r * 1.25), size=(r * 2.5, r * 2.5))
+            w = max(1.8, r * 0.14)
+            Color(1, 1, 1, 0.95)
+            if key == "search":
+                Line(circle=(ix - r * 0.12, iy + r * 0.12, r * 0.52), width=w)
+                Line(points=[ix + r * 0.26, iy - r * 0.26, ix + r * 0.70, iy - r * 0.70], width=w, cap="round")
+            elif key == "settings":
+                Line(circle=(ix, iy, r * 0.40), width=w)
+                Line(circle=(ix, iy, r * 0.14), width=w)
+                for k in range(8):
+                    a = math.radians(k * 45.0)
+                    Line(points=[ix + r * 0.62 * math.cos(a), iy + r * 0.62 * math.sin(a),
+                                 ix + r * 0.84 * math.cos(a), iy + r * 0.84 * math.sin(a)], width=w * 1.15)
+            else:
+                Line(circle=(ix, iy - r * 0.04, r * 0.52, 35, 325), width=w)
+                Line(points=[ix, iy + r * 0.08, ix, iy + r * 0.66], width=w, cap="round")
+            self._hit.append((ix - r * 1.3, iy - r * 1.3, r * 2.6, r * 2.6, lambda k=idx: self._top_tap(k)))
+        # avatar
+        ax, ay, ar = pos["avatar"]
+        Color(0.22, 0.52, 0.95, 1)
+        Ellipse(pos=(ax - ar, ay - ar), size=(ar * 2, ar * 2))
+        Color(1, 1, 1, 0.95)
+        Ellipse(pos=(ax - ar * 0.26, ay + ar * 0.02), size=(ar * 0.52, ar * 0.52))
+        Line(circle=(ax, ay - ar * 0.78, ar * 0.72, -52, 52), width=max(2.0, ar * 0.22))
+        # bateria
+        bx, by, bw = pos["bat"]
+        bh = H * 0.022
+        pct, charging = get_battery_info()
+        Color(1, 1, 1, 0.90)
+        Line(rectangle=(bx, by - bh / 2, bw, bh), width=max(1.0, H * 0.0025))
+        Rectangle(pos=(bx + bw, by - bh * 0.2), size=(H * 0.005, bh * 0.4))
+        if pct <= 15 and not charging:
+            Color(1, 0.3, 0.3, 1)
+        Rectangle(pos=(bx + bw * 0.08, by - bh * 0.36), size=(bw * 0.84 * max(0.05, min(1.0, pct / 100.0)), bh * 0.72))
+
+    def _draw_tile(self, c, item, x, y, sz, alpha, w):
+        """Una ficha: fondo de color, icono de la app y velo para las no elegidas."""
+        r = max(4.0, sz * 0.075)
+        Color(0, 0, 0, 0.40 * alpha)
+        RoundedRectangle(pos=(x + sz * 0.02, y - sz * 0.045), size=(sz, sz), radius=[r])
+        Color(1, 1, 1, alpha)
+        RoundedRectangle(texture=_cover_gradient(item.get("name", "")), pos=(x, y), size=(sz, sz), radius=[r])
+        cx, cy = x + sz / 2.0, y + sz / 2.0
+        native = _android_package_texture(item["pkg"]) if (item.get("pkg") and not is_pc_mode()) else None
+        if native is not None:
+            Color(1, 1, 1, alpha)
+            RoundedRectangle(texture=native, pos=(x + sz * 0.10, y + sz * 0.10), size=(sz * 0.80, sz * 0.80),
+                             radius=[sz * 0.16])
+        elif item.get("xmb_glyph"):
+            xmb_draw_glyph(c, item["xmb_glyph"], cx, cy, sz * 0.56)
+        else:
+            draw_icon_on(c, item.get("icon", "android_app"), cx, cy, sz * 0.70, pkg=item.get("pkg"))
+        shade = 0.34 * (1.0 - w) * alpha
+        if shade > 0.01:
+            Color(0, 0, 0, shade)
+            RoundedRectangle(pos=(x, y), size=(sz, sz), radius=[r])
+
+    def _draw_row(self, c, g, items):
+        W, H = g["W"], g["H"]
+        n = len(items)
+        xs = self._tile_positions(g, n)
+        sel = self._sel[self._tab]
+        for i in sorted(xs):
+            if i < 0 or i >= n:
+                continue
+            x = xs[i]
+            sz = self._size_of(i, g)
+            if x > W or x + sz < 0:
+                continue
+            w = max(0.0, 1.0 - abs(i - self.pos_f))
+            alpha = max(0.0, min(1.0, (x + sz) / (g["S"] * 0.9)))
+            self._draw_tile(c, items[i], x, g["y"], sz, alpha, w)
+            if w > 0.02 and self._focus == "row":
+                r = max(5.0, sz * 0.075) + dp(3)
+                Color(1, 1, 1, 0.14 * w)
+                Line(rounded_rectangle=(x - dp(8), g["y"] - dp(8), sz + dp(16), sz + dp(16), r + dp(6)), width=dp(7))
+                Color(1, 1, 1, 0.97 * w)
+                Line(rounded_rectangle=(x - dp(3.5), g["y"] - dp(3.5), sz + dp(7), sz + dp(7), r), width=dp(2.4))
+            self._hit.append((x, g["y"], sz, sz, lambda i=i: self._tile_tap(i)))
+
+    def _draw_selected(self, c, g, items):
+        W, H = g["W"], g["H"]
+        item = self._cur_item()
+        if not item:
+            return
+        x0, base = g["x"], g["y"]
+        # boton Jugar / Abrir (pastilla blanca) y boton de opciones (...)
+        ph, pw = g["ph"], g["pw"]
+        py = base - H * 0.215
+        Color(1, 1, 1, 0.98)
+        RoundedRectangle(pos=(x0, py), size=(pw, ph), radius=[ph / 2])
+        Color(*PS5_INK)
+        tx, ty = x0 + ph * 0.42, py + ph / 2
+        Triangle(points=[tx, ty - ph * 0.17, tx, ty + ph * 0.17, tx + ph * 0.28, ty])
+        self._hit.append((x0, py, pw, ph, lambda: self._activate()))
+        ox = x0 + pw + H * 0.02
+        Color(1, 1, 1, 0.20)
+        Ellipse(pos=(ox, py), size=(ph, ph))
+        Color(1, 1, 1, 0.95)
+        for k in (-1, 0, 1):
+            d = ph * 0.075
+            Ellipse(pos=(ox + ph / 2 - d + k * ph * 0.20, py + ph / 2 - d), size=(d * 2, d * 2))
+        self._hit.append((ox, py, ph, ph, lambda: launch({"action": "import_apps"})))
+        # tarjeta de informacion a la derecha
+        cx0 = g["card_x"]
+        cw = W * 0.94 - cx0
+        cy0 = H * 0.245
+        ch = H * 0.21
+        if cw > H * 0.3:
+            Color(1, 1, 1, 0.09)
+            RoundedRectangle(pos=(cx0, cy0), size=(cw, ch), radius=[dp(14)])
+            Color(1, 1, 1, 0.16)
+            Line(rounded_rectangle=(cx0, cy0, cw, ch, dp(14)), width=dp(1.1))
+
+    def _layout_labels(self, g, items):
+        W, H = g["W"], g["H"]
+        cy = g["top"]
+
+        def place(lbl, text, size, x, y, w, h=None, halign=None):
+            lbl.text = text
+            lbl.font_size = size
+            lbl.text_size = (w, None)
+            lbl.size = (w, h or size * 1.5)
+            if halign:
+                lbl.halign = halign
+            lbl.pos = (x, y)
+        # pestañas
+        tx = g["x"]
+        for i, l in enumerate(self._tab_lbls):
+            l.shorten = False
+            l.text_size = (None, None)
+            l.font_size = H * 0.038
+            l.text = self.TABS[i]
+            l.texture_update()
+            tw = l.texture_size[0]
+            l.text_size = (tw + 2, None)
+            l.size = (tw + 2, H * 0.06)
+            l.pos = (tx, cy - H * 0.03)
+            l.color = (1, 1, 1, 1) if i == self._tab else (1, 1, 1, 0.55)
+            tx += tw + H * 0.07
+        # reloj
+        self._clock.shorten = False
+        self._clock.text_size = (None, None)
+        self._clock.font_size = H * 0.034
+        self._clock.text = datetime.datetime.now().strftime("%H:%M")
+        self._clock.texture_update()
+        cw_ = self._clock.texture_size[0]
+        self._clock.text_size = (cw_ + 2, None)
+        self._clock.size = (cw_ + 2, H * 0.06)
+        self._clock.pos = (W - H * 0.06 - cw_, cy - H * 0.03)
+        # titulo, subtitulo y boton
+        item = self._cur_item()
+        visible = item is not None
+        for l in (self._title, self._sub, self._play, self._card_h, self._card_v):
+            l.opacity = 1 if visible else 0
+        if visible:
+            x0, base = g["x"], g["y"]
+            place(self._title, item.get("name", ""), H * 0.042, x0, base - H * 0.095, g["SS"] * 3.2, H * 0.06)
+            place(self._sub, item.get("sub", ""),
+                  H * 0.026, x0, base - H * 0.14, g["SS"] * 3.2, H * 0.04)
+            ph, pw = g["ph"], g["pw"]
+            py = base - H * 0.215
+            place(self._play, "Jugar" if (item.get("pkg") or item.get("pc")) else "Abrir", H * 0.034,
+                  x0 + ph * 0.95, py, pw - ph * 1.05, ph)
+            cx0 = g["card_x"]
+            cw = W * 0.94 - cx0
+            if self._tab == 0 and item.get("pkg"):
+                head = "TIEMPO DE JUEGO"
+                val = (item.get("sub") or "").replace(" jugados", "") or "Sin registrar"
+            else:
+                head = "ACCESO RÁPIDO"
+                val = item.get("sub") or item.get("name", "")
+            place(self._card_h, head, H * 0.021, cx0 + H * 0.03, H * 0.245 + H * 0.135, max(10, cw - H * 0.06), H * 0.04)
+            place(self._card_v, val, H * 0.040, cx0 + H * 0.03, H * 0.245 + H * 0.06, max(10, cw - H * 0.06), H * 0.06)
+        self._refresh_hints(g)
+
+    def _refresh_hints(self, g=None):
+        g = g or self._g()
+        lab = CTRL_LABELS.get(_JOY["type"], CTRL_LABELS["generic"])
+        txt = f"({lab['a']}) Abrir   ({lab['y']}) Importar   ({lab['lb']}/{lab['rb']}) Pestañas"
+        if get_running_game():
+            txt += f"   ({lab['start']}) Cerrar juego"
+        H, W = g["H"], g["W"]
+        self._hints.shorten = False
+        self._hints.text_size = (None, None)
+        self._hints.font_size = H * 0.026
+        self._hints.text = txt
+        self._hints.texture_update()
+        hw = self._hints.texture_size[0]
+        self._hints.text_size = (hw + 2, None)
+        self._hints.size = (hw + 2, H * 0.05)
+        self._hints.pos = (W - hw - H * 0.06, H * 0.03)
+
+    # ── seleccion y acciones ─────────────────────────────────────────────
+    def _set_sel(self, new, sound=True):
+        items = self._items()
+        if not items:
+            return
+        new = max(0, min(len(items) - 1, new))
+        if new == self._sel[self._tab]:
+            return
+        if sound:
+            play_sound("moverse entre tarjetas.wav")
+        self._sel[self._tab] = new
+        self._bd_prev = self._bd_cur
+        self._bd_cur = self._backdrop_for(self._cur_item())
+        Animation.cancel_all(self, "pos_f", "bd_a")
+        self.bd_a = 0.0
+        Animation(pos_f=float(new), duration=0.22, t="out_cubic").start(self)
+        Animation(bd_a=1.0, duration=0.40, t="out_quad").start(self)
+
+    def _set_tab(self, t):
+        if t == self._tab or t not in (0, 1):
+            return
+        play_sound("Enter & Back.wav")
+        self._tab = t
+        Animation.cancel_all(self, "pos_f", "bd_a")
+        self.pos_f = float(self._sel[t])
+        self._bd_prev = self._bd_cur
+        self._bd_cur = self._backdrop_for(self._cur_item())
+        self.bd_a = 0.0
+        Animation(bd_a=1.0, duration=0.35, t="out_quad").start(self)
+        self._redraw()
+
+    def _move(self, delta):
+        if self._focus == "top":
+            self._top_sel = max(0, min(len(self.TOP_KEYS) - 1, self._top_sel + delta))
+            play_sound("moverse entre tarjetas.wav")
+            self._redraw()
+        else:
+            self._set_sel(self._sel[self._tab] + delta)
+
+    def _up(self):
+        if self._focus == "row":
+            self._focus = "top"
+            self._top_sel = self._tab
+            play_sound("moverse entre tarjetas.wav")
+            self._redraw()
+
+    def _down(self):
+        if self._focus == "top":
+            self._focus = "row"
+            play_sound("moverse entre tarjetas.wav")
+            self._redraw()
+
+    def _back(self):
+        if self._focus == "top":
+            self._down()
+        else:
+            self._set_sel(0)
+
+    def _top_tap(self, idx):
+        self._focus = "top"
+        self._top_sel = idx
+        self._top_activate()
+
+    def _top_activate(self):
+        key = self.TOP_KEYS[self._top_sel]
+        play_sound("Enter & Back.wav")
+        if key in ("tab0", "tab1"):
+            self._focus = "row"
+            self._set_tab(0 if key == "tab0" else 1)
+            self._redraw()
+        elif key == "search":
+            self._open_screen("app_drawer")
+        elif key == "settings":
+            self._open_screen("settings")
+        elif key == "power":
+            launch({"action": "quit"})
+
+    def _tile_tap(self, i):
+        self._focus = "row"
+        if i == self._sel[self._tab]:
+            self._activate()
+        else:
+            self._set_sel(i)
+
+    def _activate(self):
+        if self._focus == "top":
+            self._top_activate()
+            return
+        data = self._cur_item()
+        if not data:
+            return
+        if data.get("fn"):
+            play_sound("Enter & Back.wav")
+            data["fn"]()
+        else:
+            play_sound("Run Title.wav")
+            launch(data)
+
+    def _open_screen(self, name):
+        if self.manager and self.manager.has_screen(name):
+            self.manager.current = name
+
+    def _next_theme(self):
+        cur = _get_app_config().get("launcher_theme", "switch")
+        nxt = LAUNCHER_THEMES[(LAUNCHER_THEMES.index(cur) + 1) % len(LAUNCHER_THEMES)] if cur in LAUNCHER_THEMES else "switch"
+        set_launcher_theme(self.manager, nxt)
+        self.manager.current = home_screen_name()
+
+    def _import(self):
+        launch({"action": "import_apps"})
+
+    # ── teclado y mando ──────────────────────────────────────────────────
+    def _key(self, window, key, scancode, codepoint, modifier):
+        if self.manager and self.manager.current != "ps5":
+            return False
+        if self._dlg is not None:
+            if key in (276, ord('a'), 1073741930):
+                self._dlg_move(-1)
+            elif key in (275, ord('d'), 1073741931):
+                self._dlg_move(+1)
+            elif key in (13, ord('z'), ord(' '), 1073741925):
+                self._dlg_confirm()
+            elif key in (27, 1073741924, 1073741944):
+                self._close_dialog()
+            return True
+        if key in (1073741944, ord('p')):
+            self._open_close_dialog()
+        elif key in (275, ord('d'), 1073741931):
+            self._move(+1)
+        elif key in (276, ord('a'), 1073741930):
+            self._move(-1)
+        elif key in (274, ord('s'), 1073741929):
+            self._down()
+        elif key in (273, ord('w'), 1073741928):
+            self._up()
+        elif key in (13, ord('z'), ord(' '), 1073741925):
+            self._activate()
+        elif key in (ord('y'), 1073741921):
+            self._import()
+        elif key in (ord('q'), 1073741939):
+            self._set_tab(0)
+        elif key in (ord('e'), 1073741940):
+            self._set_tab(1)
+        elif key in (27, 1073741924):
+            self._back()
+        else:
+            return False
+        return True
+
+    def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
+        if self.manager and self.manager.current != "ps5":
+            return
+        if self._dlg is not None:
+            if buttonid == 0:
+                self._dlg_confirm()
+            elif buttonid in (1, 9):
+                self._close_dialog()
+            elif buttonid in (13, 4):
+                self._dlg_move(-1)
+            elif buttonid in (14, 5):
+                self._dlg_move(+1)
+            return
+        if buttonid == 9:
+            self._open_close_dialog()
+        elif buttonid == 0:
+            self._activate()
+        elif buttonid == 1:
+            self._back()
+        elif buttonid == 3 or buttonid == 2:
+            self._import()
+        elif buttonid == 4:
+            self._set_tab(0)
+        elif buttonid == 5:
+            self._set_tab(1)
+        elif buttonid == 11:
+            self._up()
+        elif buttonid == 12:
+            self._down()
+        elif buttonid == 13:
+            self._move(-1)
+        elif buttonid == 14:
+            self._move(+1)
+
+    def _joy_hat(self, window, stickid, hatid, value):
+        if self.manager and self.manager.current != "ps5":
+            return
+        x, y = value
+        if self._dlg is not None:
+            if x < 0:
+                self._dlg_move(-1)
+            elif x > 0:
+                self._dlg_move(+1)
+            return
+        if x < 0:
+            self._move(-1)
+        elif x > 0:
+            self._move(+1)
+        if y > 0:
+            self._up()
+        elif y < 0:
+            self._down()
+
+    def _joy_axis(self, window, stickid, axisid, value):
+        if self.manager and self.manager.current != "ps5":
+            return
+        norm = value / 32768.0 if abs(value) > 1.5 else float(value)
+        if abs(norm) < 0.55:
+            return
+        now = Clock.get_time()
+        if now - self._stick_cooldown < 0.16:
+            return
+        self._stick_cooldown = now
+        if self._dlg is not None:
+            if axisid == 0:
+                self._dlg_move(-1 if norm < 0 else +1)
+            return
+        if axisid == 0:
+            self._move(-1 if norm < 0 else +1)
+        elif axisid == 1:
+            self._up() if norm < 0 else self._down()
+
+    # ── toque ────────────────────────────────────────────────────────────
+    def on_touch_down(self, touch):
+        if self._dlg is not None:
+            return super().on_touch_down(touch)
+        touch.ud["ps5"] = (touch.x, touch.y)
+        return True
+
+    def on_touch_up(self, touch):
+        if self._dlg is not None:
+            return super().on_touch_up(touch)
+        start = touch.ud.get("ps5")
+        if not start:
+            return super().on_touch_up(touch)
+        dx, dy = touch.x - start[0], touch.y - start[1]
+        H = Window.height
+        if abs(dx) > H * 0.07 and abs(dx) > abs(dy) * 1.3:
+            self._focus = "row"
+            self._set_sel(self._sel[self._tab] + (1 if dx < 0 else -1))
+            return True
+        if abs(dx) < H * 0.03 and abs(dy) < H * 0.03:
+            for hx, hy, hw, hh, cb in reversed(self._hit):
+                if hx <= touch.x <= hx + hw and hy <= touch.y <= hy + hh:
+                    cb()
+                    return True
+        return True
+
+    # ── ciclo de vida ────────────────────────────────────────────────────
+    def _on_resize(self):
+        self._redraw()
+
+    def apply_theme(self):
+        self._rebuild_lists()
+
+    def _tick_clock(self, dt=0):
+        self._redraw()
+
+    def on_enter(self):
+        play_sound("Home.wav")
+        self._focus = "row"
+        self._rebuild_lists()
+        if self._clock_ev is None:
+            self._clock_ev = Clock.schedule_interval(self._tick_clock, 20)
+        self._close_dialog()
+        try:
+            self.manager.get_screen("home").refresh_playtime()
+        except Exception:
+            pass
+
+    def on_leave(self):
+        if self._clock_ev is not None:
+            self._clock_ev.cancel()
+            self._clock_ev = None
 
 
 
@@ -5406,8 +6137,9 @@ class SettingsScreen(Screen):
             header("Pantalla, Brillo y Temas")
             row_toggle("Tema Oscuro (Estilo Horizon Black)", cfg.get("dark_mode", False), self._set_launcher_dark)
 
-            is_xmb = (cfg.get("launcher_theme") == "xmb")
-            row_button(f"Tema del launcher: {'XMB' if is_xmb else 'Switch'}   (tocá para cambiar)",
+            theme = cfg.get("launcher_theme", "switch")
+            is_xmb = (theme == "xmb")
+            row_button(f"Tema del launcher: {LAUNCHER_THEME_NAMES.get(theme, 'Switch')}   (tocá para cambiar)",
                        lambda: self._cycle_theme(), accent=True)
             if is_xmb:
                 header("Opciones del tema XMB")
@@ -5424,7 +6156,7 @@ class SettingsScreen(Screen):
                 if cfg.get("xmb_bg"):
                     row_button("Quitar imagen de fondo", lambda: self._clear_xmb_bg())
             
-            if not is_xmb:
+            if theme == "switch":
                 row_slider("Tamaño de las tarjetas  (izquierda: actual · derecha: el anterior, más grande)",
                            float(cfg.get("tile_scale", 0.0)), self._set_tile_scale)
 
@@ -5575,10 +6307,11 @@ class SettingsScreen(Screen):
     # ── tema XMB ──────────────────────────────────────────────────────────
     def _after_xmb_change(self):
         try:
-            if self.manager and self.manager.has_screen("xmb"):
-                self.manager.get_screen("xmb").apply_theme()
+            for nm in ("xmb", "ps5"):
+                if self.manager and self.manager.has_screen(nm):
+                    self.manager.get_screen(nm).apply_theme()
         except Exception as e:
-            print(f"Error aplicando tema XMB: {e}")
+            print(f"Error aplicando tema: {e}")
         Clock.schedule_once(lambda dt: self._build_detail("pantalla"), 0)
 
     def _cycle_theme(self):
@@ -5586,12 +6319,10 @@ class SettingsScreen(Screen):
         if not app:
             return
         play_sound("Enter & Back.wav")
-        new = "switch" if app.config_data.get("launcher_theme") == "xmb" else "xmb"
-        app.config_data["launcher_theme"] = new
-        app.save_config()
-        if new == "xmb" and self.manager and not self.manager.has_screen("xmb"):
-            self.manager.add_widget(XmbScreen(name="xmb"))
-        self._toast_msg(f"Tema del launcher: {'XMB' if new == 'xmb' else 'Switch'}")
+        cur = app.config_data.get("launcher_theme", "switch")
+        new = LAUNCHER_THEMES[(LAUNCHER_THEMES.index(cur) + 1) % len(LAUNCHER_THEMES)] if cur in LAUNCHER_THEMES else "switch"
+        set_launcher_theme(self.manager, new)
+        self._toast_msg(f"Tema del launcher: {LAUNCHER_THEME_NAMES[new]}")
         self._after_xmb_change()
 
     def _cycle_xmb(self, key, options):
@@ -6358,7 +7089,7 @@ class SwitchLauncherApp(App):
 
     def refresh_screens(self):
         try:
-            for name in ("home", "xmb", "settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures"):
+            for name in ("home", "xmb", "ps5", "settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures"):
                 if not self.root.has_screen(name):
                     continue
                 s = self.root.get_screen(name)
@@ -6470,6 +7201,8 @@ class SwitchLauncherApp(App):
         sm.add_widget(HomeScreen(name="home"))
         if self.config_data.get("launcher_theme") == "xmb":
             sm.add_widget(XmbScreen(name="xmb"))
+        elif self.config_data.get("launcher_theme") == "ps5":
+            sm.add_widget(Ps5Screen(name="ps5"))
         sm.add_widget(SettingsScreen(name="settings"))
         sm.add_widget(ControllerTestScreen(name="controller_test"))
         sm.add_widget(ImportAppsScreen(name="import_apps"))
