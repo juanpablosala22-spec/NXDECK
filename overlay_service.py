@@ -35,6 +35,8 @@ BuildVersion = autoclass('android.os.Build$VERSION')
 Looper = autoclass('android.os.Looper')
 Handler = autoclass('android.os.Handler')
 InputDevice = autoclass('android.view.InputDevice')
+Secure = autoclass('android.provider.Settings$Secure')
+GenericBroadcastReceiver = autoclass('org.kivy.android.GenericBroadcastReceiver')
 
 WRAP = -2  # ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -151,6 +153,22 @@ class OnTouch(PythonJavaClass):
         except Exception:
             log_exc()
             return False
+
+
+class OnBroadcast(PythonJavaClass):
+    __javainterfaces__ = ['org/kivy/android/GenericBroadcastReceiverCallback']
+    __javacontext__ = 'app'
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    @java_method('(Landroid/content/Context;Landroid/content/Intent;)V')
+    def onReceive(self, context, intent):
+        try:
+            self.fn()
+        except Exception:
+            log_exc("atajo")
 
 
 class OverlayManager:
@@ -409,6 +427,11 @@ class OverlayManager:
             "", lambda: self.change_brightness(-1), lambda: self.change_brightness(+1))
         add(row_bri, 6)
 
+        shot = self._btn("Capturar pantalla", self.take_screenshot)
+        lp = LLParams(-1, self.dp(44))
+        lp.setMargins(0, self.dp(12), 0, 0)
+        menu.addView(shot, lp)
+
         home = self._btn("Volver al Launcher", self.return_to_launcher, bg=0xFF0AB9E6)
         lp = LLParams(-1, self.dp(44))
         lp.setMargins(0, self.dp(12), 0, 0)
@@ -470,7 +493,7 @@ class OverlayManager:
         x = bx + self.dp(self.BTN_DP) + gap
         if x + mw > sw:
             x = max(0, bx - gap - mw)
-        y = max(0, min(by, sh - self.dp(380)))
+        y = max(0, min(by, sh - self.dp(440)))
         self.menu_params.x = x
         self.menu_params.y = y
         if add_view:
@@ -616,6 +639,44 @@ class OverlayManager:
         except Exception:
             log_exc()
 
+    # ── capturas y atajo (necesitan el servicio de accesibilidad) ──────────
+    def _accessibility_on(self):
+        enabled = Secure.getString(self.service.getContentResolver(), "enabled_accessibility_services")
+        return "NxAccessService" in str(enabled or "")
+
+    def take_screenshot(self):
+        self.hide_menu()
+        if not self._accessibility_on():
+            i = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            self.service.startActivity(i)
+            return
+        # el botón flotante no tiene que salir en la foto
+        if self.floating_btn is not None:
+            self.floating_btn.setVisibility(4)  # INVISIBLE
+
+        def shoot():
+            i = Intent("org.nxdeck.SCREENSHOT")
+            i.setPackage(self.service.getPackageName())
+            self.service.sendBroadcast(i)
+
+        def restore():
+            if self.floating_btn is not None:
+                self.floating_btn.setVisibility(0)  # VISIBLE
+
+        self.post(shoot, 400)
+        self.post(restore, 1600)
+
+    def listen_shortcut(self):
+        """Abre o cierra el menú cuando el servicio de accesibilidad detecta L3+R3."""
+        self._receiver_cb = OnBroadcast(lambda: self.toggle_menu())
+        self._receiver = GenericBroadcastReceiver(self._receiver_cb)
+        flt = IntentFilter("org.nxdeck.TOGGLE_MENU")
+        if BuildVersion.SDK_INT >= 33:
+            self.service.registerReceiver(self._receiver, flt, 4)  # RECEIVER_NOT_EXPORTED
+        else:
+            self.service.registerReceiver(self._receiver, flt)
+
     # ── acciones ──────────────────────────────────────────────────────────
     def return_to_launcher(self):
         self.hide_menu()
@@ -649,6 +710,10 @@ try:
     log("Servicio overlay iniciando (SDK %s)" % BuildVersion.SDK_INT, reset=True)
     overlay = OverlayManager()
     overlay.start()
+    try:
+        overlay.listen_shortcut()
+    except Exception:
+        log_exc("atajo")
 except Exception:
     log_exc("arranque")
 

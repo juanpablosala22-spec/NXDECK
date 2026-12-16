@@ -1312,6 +1312,50 @@ def _stat_key(data):
     return str(data.get("pc") or data.get("orig_name") or data.get("name") or "")
 
 
+MAX_PINNED = 5
+
+
+def pinned_first(games):
+    """Los favoritos fijos van primero, en el orden en que se fijaron."""
+    pins = _get_app_config().get("pinned_apps") or []
+    rank = {k: i for i, k in enumerate(pins)}
+    return sorted(games, key=lambda g: rank.get(_stat_key(g), len(pins)))
+
+
+def is_pinned(data):
+    return _stat_key(data) in (_get_app_config().get("pinned_apps") or [])
+
+
+def toggle_pinned(data):
+    """Fija o quita un favorito. Devuelve False si ya hay 5 fijos."""
+    app = App.get_running_app()
+    pins = list(app.config_data.get("pinned_apps") or [])
+    key = _stat_key(data)
+    if key in pins:
+        pins.remove(key)
+    elif len(pins) >= MAX_PINNED:
+        return False
+    else:
+        pins.append(key)
+    app.config_data["pinned_apps"] = pins
+    app.save_config()
+    reload_home_screens(app.root, select_first=True)
+    return True
+
+
+def open_accessibility_settings():
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        activity = autoclass("org.kivy.android.PythonActivity").mActivity
+        Intent = autoclass("android.content.Intent")
+        Settings = autoclass("android.provider.Settings")
+        activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    except Exception:
+        pass
+
+
 def format_playtime(ms):
     mins = int(ms // 60000)
     if mins < 1:
@@ -2385,7 +2429,7 @@ class NameDialog(TextModal):
         has_custom = (data.get("name") or "") != orig
 
         panel = _modal_panel(min(dp(460), Window.width * 0.94), dp(188))
-        panel.add_widget(Label(text="Cambiar nombre", font_size=dp(19), bold=True, color=(1, 1, 1, 1),
+        panel.add_widget(Label(text="Nombre y favorito", font_size=dp(19), bold=True, color=(1, 1, 1, 1),
                                size_hint=(1, None), height=dp(28)))
         sub = Label(text=f"Nombre original: {orig}", font_size=dp(12), color=(1, 1, 1, 0.55),
                     size_hint=(1, None), height=dp(18), halign="center", valign="middle", shorten=True)
@@ -2403,8 +2447,15 @@ class NameDialog(TextModal):
         if has_custom:
             row.add_widget(_dark_button("Original", (0.80, 0.45, 0.10, 1), self._restore))
         row.add_widget(_dark_button("Cancelar", (0.30, 0.32, 0.38, 1), self.cancel))
+        row.add_widget(_dark_button("Quitar fijo" if is_pinned(data) else "Fijar", (0.16, 0.42, 0.85, 1), self._pin))
         panel.add_widget(row)
         self.add_widget(panel)
+
+    def _pin(self):
+        ok = toggle_pinned(self._data)
+        play_sound("Enter & Back.wav" if ok else "Error.wav")
+        if ok:
+            self.dismiss()
 
     def on_opened(self):
         self.focus_later(self._input, select=True)
@@ -2566,7 +2617,7 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             rank = {k: i for i, k in enumerate(order)}
             combined.sort(key=lambda g: rank.get(_stat_key(g), 10 ** 6))  # estable: el resto conserva su orden
 
-        combined = [apply_custom_name(g) for g in combined]
+        combined = [apply_custom_name(g) for g in pinned_first(combined)]
         combined = combined[:HOME_APP_LIMIT] + [dict(DRAWER_TILE)]
         self._games_data = combined
         if select_first:
@@ -3728,7 +3779,7 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         if order:
             rank = {k: i for i, k in enumerate(order)}
             combined.sort(key=lambda g: rank.get(_stat_key(g), 10 ** 6))
-        combined = [apply_custom_name(g) for g in combined]
+        combined = [apply_custom_name(g) for g in pinned_first(combined)]
         ptm = cfg.get("playtime_ms") or {}
         for g in combined:
             ms = ptm.get(_stat_key(g), 0)
@@ -6739,6 +6790,7 @@ class SettingsScreen(Screen):
             row_toggle("Iniciar el menú flotante al abrir la app",
                        cfg.get("overlay_autostart", True), self._set_overlay_autostart)
             row_button("Permiso para controlar el brillo", lambda: request_write_settings())
+            row_button("Activar atajo L3+R3 y capturas (Accesibilidad)", lambda: open_accessibility_settings())
 
             diag_lbl = Label(
                 text="", font_size=dp(11), color=TEXT_SUB, size_hint=(1, None), height=dp(320),

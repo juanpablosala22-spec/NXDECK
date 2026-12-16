@@ -37,6 +37,9 @@ android.extra_manifest_xml = extra_manifest.xml
 
 p4a.branch = v2024.01.21
 
+# agrega el servicio de accesibilidad (atajo L3+R3 y capturas)
+p4a.hook = p4a_hook.py
+
 [buildozer]
 log_level = 2
 warn_on_root = 1
