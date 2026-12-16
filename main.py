@@ -4181,12 +4181,18 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         self._bd_prev = None
         self._bd_cur = None
         self._hit = []
+        self._label_key = None
+        self._bat = (0.0, (100, False))
+        self._trigger = Clock.create_trigger(lambda dt: self._redraw(), -1)
+        self._shade_left = self._shade(0.80, 1.7, horizontal=True)
+        self._shade_bottom = self._shade(0.78, 1.6)
+        self._shade_top = self._shade(0.55, 1.5, from_top=True)
         self._grad_tex = _xmb_gradient_texture(PS5_TOP, PS5_BOT)
         self._build()
         Window.bind(on_key_down=self._key)
         Window.bind(on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat, on_joy_axis=self._joy_axis)
         Window.bind(size=lambda *a: self._on_resize())
-        self.bind(pos_f=lambda *a: self._redraw(), bd_a=lambda *a: self._redraw())
+        self.bind(pos_f=lambda *a: self._trigger(), bd_a=lambda *a: self._trigger())
 
     # ── construccion ─────────────────────────────────────────────────────
     def _mk(self, color=(1, 1, 1, 1), bold=False, halign="left"):
@@ -4214,6 +4220,15 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         self._hints = self._mk(color=(1, 1, 1, 0.70), halign="right")
 
     # ── contenido ────────────────────────────────────────────────────────
+    MAX_APPS = 5
+
+    def _ps5_games(self):
+        """Las 5 apps más recientes y al final el cajón con todas."""
+        apps = [g for g in self._game_items() if not g.get("fn")][:self.MAX_APPS]
+        apps.append({"name": "Todas las apps", "sub": "Cajón de aplicaciones", "xmb_glyph": "app",
+                     "fn": lambda: self._open_screen("app_drawer")})
+        return apps
+
     def _media_items(self):
         def pkg_item(name, sub, pkg):
             return {"name": name, "sub": sub, "pkg": pkg if not is_pc_mode() else None, "xmb_glyph": "photo",
@@ -4238,7 +4253,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         ]
 
     def _rebuild_lists(self):
-        self._lists = [self._game_items(), self._media_items()]
+        self._lists = [self._ps5_games(), self._media_items()]
         for t in (0, 1):
             self._sel[t] = max(0, min(self._sel[t], max(0, len(self._lists[t]) - 1)))
         self.pos_f = float(self._sel[self._tab])
@@ -4249,7 +4264,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
 
     def reload_games(self, select_first=False):
         """Compatibilidad con HomeScreen: refresca la lista de Juegos."""
-        self._lists[0] = self._game_items()
+        self._lists[0] = self._ps5_games()
         if select_first:
             self._sel[0] = 0
         self._sel[0] = max(0, min(self._sel[0], max(0, len(self._lists[0]) - 1)))
@@ -4314,7 +4329,13 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         c.clear()
         self._hit = []
         items = self._items()
-        self._layout_labels(g, items)      # primero los textos (se miden), después el dibujo que depende de ellos
+        # medir textos es caro: solo si cambió algo, no en cada cuadro de la animación
+        item = self._cur_item() or {}
+        key = (W, H, self._tab, item.get("name"), item.get("sub"), _JOY["type"],
+               bool(get_running_game()), datetime.datetime.now().strftime("%H:%M"))
+        if key != self._label_key:
+            self._label_key = key
+            self._layout_labels(g, items)
         with c:
             self._draw_backdrop(c, g)
             self._draw_top(c, g)
@@ -4326,33 +4347,31 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         W, H = g["W"], g["H"]
         Color(1, 1, 1, 1)
         Rectangle(texture=self._grad_tex, pos=(0, 0), size=(W, H))
-        # arte del juego elegido, agrandado (se ve borroso) y con el borde izquierdo desvanecido
-        N = 22
+        # arte del juego elegido, agrandado (se ve borroso)
         for tex, a in ((self._bd_prev, 1.0 - self.bd_a), (self._bd_cur, self.bd_a)):
             if tex is None or a <= 0.01:
                 continue
-            s_ = W * 0.92
-            left = W * 0.64 - s_ / 2
-            top_y = H * 0.60 - s_ / 2
-            for k in range(N):
-                u0, u1 = k / float(N), (k + 1) / float(N)
-                Color(0.80, 0.84, 0.95, 0.60 * a * min(1.0, (k + 0.5) / (N * 0.55)))
-                Rectangle(texture=tex, pos=(left + s_ * u0, top_y), size=(s_ / N, s_),
-                          tex_coords=(u0, 0, u1, 0, u1, 1, u0, 1))
+            Color(0.80, 0.84, 0.95, 0.55 * a)
+            Rectangle(texture=tex, pos=(0, H * 0.60 - W / 2), size=(W, W))
         # sombras para que se lea el texto: izquierda, abajo y arriba
-        n = 28
-        lw = W * 0.66
-        for k in range(n):
-            Color(0, 0.01, 0.04, 0.80 * (1.0 - k / float(n)) ** 1.7)
-            Rectangle(pos=(lw * k / n, 0), size=(lw / n, H))
-        bh = H * 0.46
-        for k in range(n):
-            Color(0, 0.01, 0.04, 0.78 * (1.0 - k / float(n)) ** 1.6)
-            Rectangle(pos=(0, bh * k / n), size=(W, bh / n))
-        th = H * 0.20
-        for k in range(16):
-            Color(0, 0.01, 0.04, 0.55 * (1.0 - k / 16.0) ** 1.5)
-            Rectangle(pos=(0, H - th * (k + 1) / 16.0), size=(W, th / 16.0))
+        Color(1, 1, 1, 1)
+        Rectangle(texture=self._shade_left, pos=(0, 0), size=(W * 0.66, H))
+        Rectangle(texture=self._shade_bottom, pos=(0, 0), size=(W, H * 0.46))
+        Rectangle(texture=self._shade_top, pos=(0, H * 0.80), size=(W, H * 0.20))
+
+    def _shade(self, alpha, power, horizontal=False, from_top=False):
+        """Degradado transparente de 64 píxeles (reemplaza decenas de rectángulos)."""
+        from kivy.graphics.texture import Texture
+        n = 64
+        tex = Texture.create(size=(n, 1) if horizontal else (1, n), colorfmt="rgba")
+        buf = bytearray()
+        for i in range(n):
+            u = i / float(n - 1)
+            k = u if from_top else 1.0 - u
+            buf += bytes((0, 3, 10, int(255 * alpha * k ** power)))
+        tex.blit_buffer(bytes(buf), colorfmt="rgba", bufferfmt="ubyte")
+        tex.mag_filter = "linear"
+        return tex
 
     def _top_centers(self, g):
         """Centro y radio de cada elemento de la barra de arriba (pestañas e iconos)."""
@@ -4420,7 +4439,9 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         # bateria
         bx, by, bw = pos["bat"]
         bh = H * 0.022
-        pct, charging = get_battery_info()
+        if time.time() - self._bat[0] > 15:
+            self._bat = (time.time(), get_battery_info())
+        pct, charging = self._bat[1]
         Color(1, 1, 1, 0.90)
         Line(rectangle=(bx, by - bh / 2, bw, bh), width=max(1.0, H * 0.0025))
         Rectangle(pos=(bx + bw, by - bh * 0.2), size=(H * 0.005, bh * 0.4))
@@ -4695,7 +4716,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         self.manager.current = home_screen_name()
 
     def _rename_current(self):
-        if self._tab != 0:
+        if self._tab != 0 or (self._cur_item() or {}).get("fn"):
             return
         open_rename_dialog(self, self._cur_item())
 
