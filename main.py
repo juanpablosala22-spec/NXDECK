@@ -89,10 +89,22 @@ def _get_app_config():
 
 _SOUND_CACHE = {}
 
+# Sonidos que cambian con el tema PS5
+PS5_SOUNDS = {
+    "moverse entre tarjetas.wav": "ps5_scroll.wav",
+    "Enter & Back.wav": "ps5_select.wav",
+    "back": "ps5_back.wav",
+}
+
+
 def play_sound(filename):
     cfg = _get_app_config()
     if not cfg.get("sound_enabled", True):
         return
+    if cfg.get("launcher_theme") == "ps5":
+        filename = PS5_SOUNDS.get(filename, filename)
+    elif filename == "back":
+        filename = "Enter & Back.wav"
     try:
         if filename not in _SOUND_CACHE:
             p = os.path.join(APP_DIR, "assets", "sounds", filename)
@@ -5608,7 +5620,7 @@ class _GridScreen(Screen):
             self._select(new)
 
     def _go_back(self):
-        play_sound("Enter & Back.wav")
+        play_sound("back")
         if self.manager:
             self.manager.current = home_screen_name()
 
@@ -6442,7 +6454,7 @@ class ImportAppsScreen(Screen):
             self._move(1)
 
     def _go_back(self):
-        play_sound("Enter & Back.wav")
+        play_sound("back")
         self._pkg_input.focus = False
         if self.manager:
             self.manager.current = home_screen_name()
@@ -6963,7 +6975,7 @@ class SettingsScreen(Screen):
             self._select_cat_idx(self._cat_idx + 1)
 
     def _go_back(self):
-        play_sound("Enter & Back.wav")
+        play_sound("back")
         if self.manager:
             self.manager.current = home_screen_name()
 
@@ -7438,7 +7450,7 @@ class ProfilesScreen(Screen):
         self._scroll.scroll_y = max(0.0, min(1.0, self._scroll.scroll_y + delta))
 
     def _go_back(self):
-        play_sound("Enter & Back.wav")
+        play_sound("back")
         if self.manager:
             self.manager.current = home_screen_name()
 
@@ -7523,47 +7535,94 @@ class ProfilesScreen(Screen):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class BootScreen(Screen):
+    """Animación de arranque distinta para cada tema (Switch, XMB, PS5)."""
+
+    # tema: (color de fondo, sonido, duración en segundos)
+    STYLES = {
+        "switch": ((0.90, 0.00, 0.07, 1), "switch_start.wav", 1.8),
+        "xmb": ((0.02, 0.07, 0.22, 1), "xmb_start.wav", 3.0),
+        "ps5": ((0, 0, 0, 1), "ps5_start.wav", 3.3),
+    }
+    frame = NumericProperty(0.0)
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        root = FloatLayout()
-        with root.canvas.before:
-            Color(0.90, 0.00, 0.07, 1)
-            self._bg = Rectangle(pos=root.pos, size=root.size)
-        root.bind(pos=lambda *a: setattr(self._bg, "pos", root.pos),
-                  size=lambda *a: setattr(self._bg, "size", root.size))
+        theme = _get_app_config().get("launcher_theme", "switch")
+        self.theme = theme if theme in self.STYLES else "switch"
+        self._root = FloatLayout()
+        self._art = Widget()
+        self._root.add_widget(self._art)
+        self._txt = Label(text="NXDECK", bold=self.theme == "switch",
+                          font_size=dp(20 if self.theme == "switch" else 40),
+                          color=WHITE, opacity=0,
+                          pos_hint={"center_x": 0.5,
+                                    "center_y": 0.36 if self.theme == "switch" else 0.5})
+        self._root.add_widget(self._txt)
+        self.add_widget(self._root)
+        self.bind(frame=self._draw, size=self._draw, pos=self._draw)
 
-        self._logo = Widget(size_hint=(None, None), size=(dp(92), dp(92)),
-                            pos_hint={"center_x": 0.5, "center_y": 0.55},
-                            opacity=0)
-        self._logo.bind(pos=self._redraw_logo, size=self._redraw_logo)
+    def _draw(self, *a):
+        c = self._art.canvas
+        c.clear()
+        x, y = self.pos
+        w, h = self.size
+        t = self.frame
+        with c:
+            Color(*self.STYLES[self.theme][0])
+            Rectangle(pos=self.pos, size=self.size)
+            getattr(self, "_draw_" + self.theme)(x, y, w, h, t)
 
-        self._txt = Label(text="NXDECK", font_size=dp(20), bold=True,
-                          color=WHITE, pos_hint={"center_x": 0.5, "center_y": 0.36},
-                          opacity=0)
+    def _draw_switch(self, x, y, w, h, t):
+        # Cuatro tarjetas que se juntan en una grilla (marca propia de NXDeck)
+        k = min(1.0, t / 0.55)
+        away = dp(60) * (1 - k) ** 3
+        cx, cy = x + w / 2, y + h * 0.56
+        side, gap = dp(34), dp(5)
+        Color(1, 1, 1, min(1.0, k * 2))
+        for sx, sy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+            px = cx + (gap if sx > 0 else -gap - side) + sx * away
+            py = cy + (gap if sy > 0 else -gap - side) + sy * away
+            RoundedRectangle(pos=(px, py), size=(side, side), radius=[dp(9)])
 
-        root.add_widget(self._logo)
-        root.add_widget(self._txt)
-        self.add_widget(root)
+    def _draw_xmb(self, x, y, w, h, t):
+        # Ondas de luz que cruzan la pantalla
+        fade = min(1.0, t / 0.9)
+        for i in range(7):
+            pts = []
+            for n in range(49):
+                u = n / 48.0
+                wave_y = math.sin(u * 5.0 + t * 1.6 + i * 0.35) * h * 0.07
+                wave_y += math.sin(u * 2.3 - t * 0.9 + i * 0.2) * h * 0.05
+                pts += [x + u * w, y + h * 0.36 + wave_y + i * dp(5)]
+            Color(0.45, 0.72, 1.0, fade * (0.32 - i * 0.035))
+            Line(points=pts, width=dp(1.3))
 
-    def _redraw_logo(self, *a):
-        self._logo.canvas.clear()
-        x, y = self._logo.pos
-        w, h = self._logo.size
-        with self._logo.canvas:
-            Color(*WHITE)
-            Line(rounded_rectangle=[x + dp(4), y + dp(6), w * 0.40, h - dp(12), dp(14), 0, 0, dp(14)], width=dp(4.0))
-            Ellipse(pos=(x + dp(14), y + h * 0.62), size=(dp(12), dp(12)))
-            RoundedRectangle(pos=(x + w * 0.52, y + dp(6)), size=(w * 0.40, h - dp(12)), radius=[0, dp(14), dp(14), 0])
-            Color(0.90, 0.00, 0.07, 1)
-            Ellipse(pos=(x + w * 0.65, y + h * 0.34), size=(dp(12), dp(12)))
+    def _draw_ps5(self, x, y, w, h, t):
+        # Resplandor central y partículas que suben
+        glow = min(1.0, t / 1.2)
+        for i in range(9, 0, -1):
+            r = h * 0.07 * i
+            Color(0.10, 0.32, 0.85, 0.028 * glow)
+            Ellipse(pos=(x + w / 2 - r * 1.6, y + h / 2 - r), size=(r * 3.2, r * 2))
+        for i in range(70):
+            px = (i * 0.618034) % 1.0
+            py = ((i * 0.754878) + t * (0.03 + (i % 5) * 0.012)) % 1.0
+            a = glow * (0.25 + 0.35 * abs(math.sin(t * 2 + i)))
+            d = dp(1.5 + i % 3)
+            Color(0.75, 0.86, 1.0, a)
+            Ellipse(pos=(x + px * w, y + py * h), size=(d, d))
 
     def on_enter(self):
+        self._draw()
         Clock.schedule_once(self._anim, 0.25)
 
     def _anim(self, dt):
-        Animation(opacity=1, duration=0.45, t="out_back").start(self._logo)
-        Clock.schedule_once(lambda dt: Animation(opacity=1, duration=0.35).start(self._txt), 0.35)
-        Clock.schedule_once(self._go, 1.8)
+        _color, sound, length = self.STYLES[self.theme]
+        play_sound(sound)
+        Animation(frame=length, duration=length).start(self)
+        delay = 0.35 if self.theme == "switch" else 0.8
+        Clock.schedule_once(lambda dt: Animation(opacity=1, duration=0.6).start(self._txt), delay)
+        Clock.schedule_once(self._go, length)
 
     def _go(self, dt):
         anim = Animation(opacity=0, duration=0.35)
@@ -8112,7 +8171,7 @@ class ControllerTestScreen(Screen):
         self._redraw_pad()
 
     def _go_back(self):
-        play_sound("Enter & Back.wav")
+        play_sound("back")
         if self.manager:
             self.manager.current = home_screen_name()
 
