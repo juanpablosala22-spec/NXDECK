@@ -26,6 +26,7 @@ from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.label import Label
 from kivy.uix.widget import Widget
 from kivy.uix.button import Button
@@ -799,14 +800,14 @@ def set_controller_type(t):
     _save_ctrl_cfg()
 
 
-def pick_xmb_background(on_done):
+def pick_xmb_background(on_done, prefix="xmb_bg", max_dim=2200):
     """Elige una imagen y la guarda (reducida) en la carpeta de datos de la app.
     on_done(ruta_o_None, error_o_None) se llama en el hilo de Kivy."""
     app = App.get_running_app()
     if not app:
         return
     os.makedirs(app.user_data_dir, exist_ok=True)
-    dest = os.path.join(app.user_data_dir, "xmb_bg_%d.jpg" % int(time.time()))
+    dest = os.path.join(app.user_data_dir, "%s_%d.jpg" % (prefix, int(time.time())))
 
     def finish(path, err=None):
         Clock.schedule_once(lambda dt: on_done(path, err), 0)
@@ -833,7 +834,7 @@ def pick_xmb_background(on_done):
                     s.close()
                     w, h = int(opts.outWidth), int(opts.outHeight)
                     sample = 1
-                    while max(w, h) / float(sample) > 2200:
+                    while max(w, h) / float(sample) > max_dim:
                         sample *= 2
                     o2 = Options()
                     o2.inSampleSize = sample
@@ -1296,7 +1297,7 @@ def _stat_key(data):
     pkg = data.get("pkg") or ""
     if pkg:
         return pkg.split("/", 1)[0]
-    return str(data.get("pc") or data.get("name") or "")
+    return str(data.get("pc") or data.get("orig_name") or data.get("name") or "")
 
 
 def format_playtime(ms):
@@ -1309,6 +1310,292 @@ def format_playtime(ms):
     if m == 0:
         return f"{h} h"
     return f"{h} h {m} min"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NOMBRES PERSONALIZADOS DE JUEGOS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def original_name(data):
+    data = data or {}
+    return data.get("orig_name") or data.get("name") or ""
+
+
+def apply_custom_name(data):
+    """Devuelve el item con el nombre que eligió el usuario (es una copia: el original no se toca)."""
+    if not data or data.get("action"):
+        return data
+    custom = (_get_app_config().get("custom_names") or {}).get(_stat_key(data))
+    if not custom:
+        return data
+    d = dict(data)
+    d["orig_name"] = original_name(data)
+    d["name"] = custom
+    return d
+
+
+def set_custom_name(data, new_name):
+    """Guarda (o borra, si queda vacío o igual al original) el nombre personalizado de un juego."""
+    app = App.get_running_app()
+    if not app or not data or data.get("action"):
+        return
+    key = _stat_key(data)
+    new_name = " ".join((new_name or "").split())[:40]
+    names = dict(app.config_data.get("custom_names") or {})
+    if not new_name or new_name == original_name(data):
+        names.pop(key, None)
+    else:
+        names[key] = new_name
+    app.config_data["custom_names"] = names
+    app.save_config()
+    refresh_after_rename()
+
+
+def refresh_after_rename():
+    try:
+        app = App.get_running_app()
+        if app and app.root:
+            reload_home_screens(app.root)
+    except Exception:
+        pass
+    refresh_profiles_screen()
+
+
+def refresh_profiles_screen():
+    try:
+        app = App.get_running_app()
+        if app and app.root and app.root.has_screen("profiles"):
+            app.root.get_screen("profiles").refresh()
+    except Exception:
+        pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PERFILES Y LOGROS
+# ─────────────────────────────────────────────────────────────────────────────
+
+MAX_PROFILES = 6
+PROFILE_NAME_MAX = 20
+PROFILE_BIO_MAX = 90
+
+# (horas necesarias, nivel)
+GAME_HOUR_TIERS = [(1, "Bronce"), (5, "Bronce"), (10, "Plata"), (25, "Plata"), (50, "Oro"), (100, "Platino")]
+TOTAL_HOUR_TIERS = [(5, "Bronce"), (25, "Plata"), (100, "Oro"), (250, "Platino")]
+EXPLORER_TIERS = [(3, "Bronce"), (5, "Plata"), (10, "Oro")]   # juegos distintos probados
+TIER_COLORS = {
+    "Bronce":  (0.80, 0.50, 0.22, 1),
+    "Plata":   (0.74, 0.78, 0.84, 1),
+    "Oro":     (0.98, 0.78, 0.15, 1),
+    "Platino": (0.55, 0.80, 1.00, 1),
+}
+TIER_RANK = {"Bronce": 1, "Plata": 2, "Oro": 3, "Platino": 4}
+
+
+def get_profiles():
+    profs = _get_app_config().get("profiles")
+    return profs if isinstance(profs, list) else []
+
+
+def get_active_profile():
+    profs = get_profiles()
+    pid = _get_app_config().get("active_profile")
+    for p in profs:
+        if p.get("id") == pid:
+            return p
+    return profs[0] if profs else None
+
+
+def _new_profile_id():
+    used = {p.get("id") for p in get_profiles()}
+    n = int(time.time() * 1000)
+    while "p%d" % n in used:
+        n += 1
+    return "p%d" % n
+
+
+def ensure_default_profile():
+    """Garantiza que haya al menos un perfil y uno activo. El primero hereda las horas ya medidas."""
+    app = App.get_running_app()
+    if not app:
+        return
+    cfg = app.config_data
+    raw = cfg.get("profiles")
+    profs = [p for p in (raw if isinstance(raw, list) else []) if isinstance(p, dict) and p.get("id")]
+    changed = profs != raw
+    if not profs:
+        profs = [{
+            "id": "p%d" % int(time.time() * 1000),
+            "name": "Jugador",
+            "bio": "",
+            "photo": "",
+            "created": int(time.time()),
+            "playtime_ms": dict(cfg.get("playtime_ms") or {}),
+        }]
+        changed = True
+    cfg["profiles"] = profs
+    if cfg.get("active_profile") not in [p["id"] for p in profs]:
+        cfg["active_profile"] = profs[0]["id"]
+        changed = True
+    if changed:
+        app.save_config()
+
+
+def _remove_profile_photo(path):
+    """Borra una foto de perfil, pero solo si es un archivo que creó la propia app."""
+    try:
+        app = App.get_running_app()
+        if (path and app
+                and os.path.dirname(os.path.abspath(path)) == os.path.abspath(app.user_data_dir)
+                and os.path.basename(path).startswith("profile_")):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def set_active_profile(pid):
+    app = App.get_running_app()
+    if app and any(p.get("id") == pid for p in get_profiles()):
+        app.config_data["active_profile"] = pid
+        app.save_config()
+
+
+def update_profile(pid, name, bio, photo):
+    app = App.get_running_app()
+    if not app:
+        return
+    for p in get_profiles():
+        if p.get("id") == pid:
+            if p.get("photo") and p.get("photo") != photo:
+                _remove_profile_photo(p.get("photo"))
+            p["name"] = name
+            p["bio"] = bio
+            p["photo"] = photo or ""
+            break
+    app.save_config()
+
+
+def create_profile(name, bio="", photo=""):
+    app = App.get_running_app()
+    if not app or len(get_profiles()) >= MAX_PROFILES:
+        return None
+    p = {"id": _new_profile_id(), "name": name, "bio": bio, "photo": photo or "",
+         "created": int(time.time()), "playtime_ms": {}}
+    profs = list(get_profiles())
+    profs.append(p)
+    app.config_data["profiles"] = profs
+    app.config_data["active_profile"] = p["id"]
+    app.save_config()
+    return p
+
+
+def delete_profile(pid):
+    app = App.get_running_app()
+    profs = get_profiles()
+    if not app or len(profs) <= 1:
+        return False
+    for p in profs:
+        if p.get("id") == pid:
+            _remove_profile_photo(p.get("photo"))
+    profs = [p for p in profs if p.get("id") != pid]
+    app.config_data["profiles"] = profs
+    if app.config_data.get("active_profile") == pid:
+        app.config_data["active_profile"] = profs[0]["id"]
+    app.save_config()
+    return True
+
+
+def credit_profile_playtime(old_totals, new_totals):
+    """Suma al perfil activo el tiempo de juego nuevo (diferencia entre dos mediciones)."""
+    p = get_active_profile()
+    if not p:
+        return
+    pt = p.setdefault("playtime_ms", {})
+    old_totals = old_totals or {}
+    for k, v in (new_totals or {}).items():
+        d = v - old_totals.get(k, 0)
+        if d > 0:
+            pt[k] = pt.get(k, 0) + d
+
+
+def known_games():
+    """{clave: nombre} de los juegos/apps del launcher (con el nombre que les puso el usuario)."""
+    cfg = _get_app_config()
+    out = {}
+    for g in list(DEFAULT_GAMES) + list(cfg.get("imported_apps") or []):
+        if g.get("action"):
+            continue
+        key = _stat_key(g)
+        if key:
+            out[key] = apply_custom_name(g).get("name") or original_name(g) or key
+    return out
+
+
+def profile_stats(profile):
+    """(milisegundos jugados en total, cantidad de juegos distintos con al menos 1 min)."""
+    known = known_games()
+    pt = {k: v for k, v in ((profile or {}).get("playtime_ms") or {}).items() if k in known and v > 0}
+    return sum(pt.values()), sum(1 for v in pt.values() if v >= 60000)
+
+
+def _hours_label(h):
+    return "1 hora" if h == 1 else f"{h} horas"
+
+
+def compute_badges(profile):
+    """Lista de logros del perfil, ordenados de mayor a menor nivel.
+    Cada logro: medal (texto de la medalla), tier, title, sub."""
+    cfg = _get_app_config()
+    known = known_games()
+    profile = profile or {}
+    pt = {k: v for k, v in (profile.get("playtime_ms") or {}).items() if k in known and v > 0}
+    out = []
+
+    # Un logro por juego: el nivel más alto de horas que alcanzó ("Jugaste 5 horas a Batman")
+    for key, ms in pt.items():
+        reached = [t for t in GAME_HOUR_TIERS if ms / 3600000.0 >= t[0]]
+        if not reached:
+            continue
+        h, tier = reached[-1]
+        out.append({"medal": f"{h}h", "tier": tier,
+                    "title": f"Jugaste {_hours_label(h)} a {known[key]}",
+                    "sub": f"{tier} · {format_playtime(ms)} en total",
+                    "rank": TIER_RANK[tier], "w": ms})
+
+    total_ms = sum(pt.values())
+    reached = [t for t in TOTAL_HOUR_TIERS if total_ms / 3600000.0 >= t[0]]
+    if reached:
+        h, tier = reached[-1]
+        out.append({"medal": f"{h}h", "tier": tier,
+                    "title": f"Jugaste {_hours_label(h)} en total",
+                    "sub": f"{tier} · sumando todos tus juegos",
+                    "rank": TIER_RANK[tier], "w": total_ms})
+
+    tried = sum(1 for v in pt.values() if v >= 600000)   # al menos 10 min
+    reached = [t for t in EXPLORER_TIERS if tried >= t[0]]
+    if reached:
+        n, tier = reached[-1]
+        out.append({"medal": f"x{n}", "tier": tier,
+                    "title": f"Probaste {n} juegos distintos",
+                    "sub": f"{tier} · Explorador",
+                    "rank": TIER_RANK[tier], "w": tried})
+
+    photo = profile.get("photo") or ""
+    if profile.get("name") and profile.get("bio") and photo and os.path.exists(photo):
+        out.append({"medal": "ID", "tier": "Plata", "title": "Perfil completo",
+                    "sub": "Plata · Nombre, descripción y foto",
+                    "rank": TIER_RANK["Plata"], "w": 0})
+
+    renamed = len(cfg.get("custom_names") or {})
+    if renamed:
+        tier = "Plata" if renamed >= 5 else "Bronce"
+        out.append({"medal": "Aa", "tier": tier,
+                    "title": "Personalizaste tus juegos" if renamed > 1 else "Le cambiaste el nombre a un juego",
+                    "sub": f"{tier} · {renamed} {'nombres propios' if renamed > 1 else 'nombre propio'}",
+                    "rank": TIER_RANK[tier], "w": renamed})
+
+    out.sort(key=lambda b: (-b["rank"], -b["w"]))
+    return out
+
 
 
 def _accumulate(events, totals, active, cursor, now):
@@ -1591,6 +1878,11 @@ def draw_icon_on(canvas, name, cx, cy, size, light=False, pkg=None):
             Color(*WHITE)
             Rectangle(pos=(cx-q*0.9, cy+e*0.2), size=(s*0.44, e*1.2))
             Rectangle(pos=(cx-q*0.9, cy-e*1.4), size=(s*0.30, e*1.2))
+        elif name == "profile":
+            Color(*NBLU)
+            Ellipse(pos=(cx - s*0.17, cy + s*0.02), size=(s*0.34, s*0.34))
+            RoundedRectangle(pos=(cx - s*0.31, cy - s*0.40), size=(s*0.62, s*0.38),
+                             radius=[s*0.30, s*0.30, dp(3), dp(3)])
         elif name == "shop":
             Color(*NORG)
             RoundedRectangle(pos=(cx-h*0.72, cy-h*0.78), size=(s*0.72, s*0.68), radius=[dp(5)])
@@ -1664,7 +1956,7 @@ DRAWER_TILE = {"name": "Todas las apps", "icon": "app_drawer", "pkg": None, "pc"
                "action": "app_drawer", "color": [0.17, 0.20, 0.27, 1]}
 
 DOCK = [
-    {"name": "Noticias",       "icon": "news",         "pkg": "com.google.android.apps.magazines", "pc": "https://news.google.com", "action": "news"},
+    {"name": "Perfiles",       "icon": "profile",      "pkg": None, "pc": None, "action": "profiles"},
     {"name": "eShop",          "icon": "eshop",         "pkg": None, "pc": None, "action": "eshop"},
     {"name": "Álbum",          "icon": "gallery_dock", "pkg": None, "pc": None, "action": "captures"},
     {"name": "Mandos",         "icon": "controllers",  "pkg": None, "pc": None, "action": "controller_test"},
@@ -1940,6 +2232,197 @@ class CloseGameDialogMixin:
         self._dlg_paint()
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# CUADROS CON CAMPO DE TEXTO (cambiar nombre de juegos, editar perfil)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TEXT_MODALS = [0]
+
+
+def text_modal_open():
+    """True mientras hay un cuadro con campo de texto abierto: las pantallas de fondo
+    dejan de leer teclado y mando para que se pueda escribir sin que se muevan las tarjetas."""
+    return _TEXT_MODALS[0] > 0
+
+
+def _modal_panel(width, height):
+    """Panel oscuro con borde cyan, anclado arriba para que el teclado del celular no lo tape."""
+    panel = BoxLayout(orientation="vertical", size_hint=(None, None), size=(width, height),
+                      padding=dp(12), spacing=dp(6),
+                      pos_hint={"center_x": 0.5, "top": 0.97})
+    with panel.canvas.before:
+        Color(0.11, 0.12, 0.16, 1)
+        pbg = RoundedRectangle(pos=panel.pos, size=panel.size, radius=[dp(10)])
+        Color(SEL_CYAN[0], SEL_CYAN[1], SEL_CYAN[2], 1)
+        pline = Line(rounded_rectangle=[panel.x, panel.y, panel.width, panel.height, dp(10)], width=dp(1.6))
+
+    def _sync(*a):
+        pbg.pos, pbg.size = panel.pos, panel.size
+        pline.rounded_rectangle = [panel.x, panel.y, panel.width, panel.height, dp(10)]
+
+    panel.bind(pos=_sync, size=_sync)
+    return panel
+
+
+def _dark_input(**kw):
+    return TextInput(
+        background_normal="", background_active="", background_color=(0.19, 0.21, 0.27, 1),
+        foreground_color=(1, 1, 1, 1), cursor_color=SEL_CYAN, hint_text_color=(1, 1, 1, 0.38),
+        selection_color=(SEL_CYAN[0], SEL_CYAN[1], SEL_CYAN[2], 0.35),
+        font_size=dp(16), padding=[dp(12), dp(10)], write_tab=False, **kw)
+
+
+def _dark_button(text, color, on_release):
+    b = Button(text=text, font_size=dp(15), bold=True, background_normal="", background_down="",
+               background_color=color, color=(1, 1, 1, 1))
+    b.bind(on_release=lambda *a: on_release())
+    return b
+
+
+class TextModal(_Scrim):
+    """Base de los cuadros con campo de texto: oscurece el fondo, se cierra con Esc / botón B
+    y avisa al resto de las pantallas (text_modal_open) mientras está abierto."""
+
+    def __init__(self, **kw):
+        super().__init__(size_hint=(1, 1), **kw)
+        with self.canvas.before:
+            Color(0, 0, 0, 0.72)
+            self._shade = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=lambda *a: setattr(self._shade, "pos", self.pos),
+                  size=lambda *a: setattr(self._shade, "size", self.size))
+        self._host = None
+        self._counted = False
+        self._old_sim = ""
+        self.bind(parent=self._on_parent)
+
+    def open_in(self, host, root):
+        self._host = host
+        root.add_widget(self)
+        try:
+            host._dlg = self      # así la pantalla no abre encima el cartel de "cerrar juego"
+        except Exception:
+            pass
+        self.on_opened()
+
+    def on_opened(self):
+        pass
+
+    def _on_parent(self, inst, parent):
+        if parent is not None and not self._counted:
+            self._counted = True
+            _TEXT_MODALS[0] += 1
+            Window.bind(on_key_down=self._modal_key, on_joy_button_down=self._modal_joy)
+            try:
+                self._old_sim = Window.softinput_mode
+                Window.softinput_mode = "below_target"
+            except Exception:
+                pass
+        elif parent is None and self._counted:
+            self._counted = False
+            _TEXT_MODALS[0] = max(0, _TEXT_MODALS[0] - 1)
+            Window.unbind(on_key_down=self._modal_key, on_joy_button_down=self._modal_joy)
+            try:
+                Window.softinput_mode = self._old_sim
+            except Exception:
+                pass
+            try:
+                if getattr(self._host, "_dlg", None) is self:
+                    self._host._dlg = None
+            except Exception:
+                pass
+            self.on_closed()
+
+    def on_closed(self):
+        pass
+
+    def dismiss(self):
+        if self.parent is not None:
+            self.parent.remove_widget(self)
+
+    def cancel(self):
+        self.dismiss()
+
+    def _modal_key(self, window, key, scancode, codepoint, modifier):
+        if key == 27:
+            self.cancel()
+            return True
+        return False
+
+    def _modal_joy(self, window, stickid, buttonid):
+        if joy_canon(buttonid) == 1:
+            self.cancel()
+
+    def focus_later(self, widget, select=False):
+        def _f(dt):
+            widget.focus = True
+            if select:
+                try:
+                    widget.select_all()
+                except Exception:
+                    pass
+        Clock.schedule_once(_f, 0.2)
+
+
+class NameDialog(TextModal):
+    """Cuadro para cambiarle el nombre a un juego."""
+
+    def __init__(self, data, **kw):
+        super().__init__(**kw)
+        self._data = data
+        orig = original_name(data)
+        has_custom = (data.get("name") or "") != orig
+
+        panel = _modal_panel(min(dp(460), Window.width * 0.94), dp(188))
+        panel.add_widget(Label(text="Cambiar nombre", font_size=dp(19), bold=True, color=(1, 1, 1, 1),
+                               size_hint=(1, None), height=dp(28)))
+        sub = Label(text=f"Nombre original: {orig}", font_size=dp(12), color=(1, 1, 1, 0.55),
+                    size_hint=(1, None), height=dp(18), halign="center", valign="middle", shorten=True)
+        sub.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        panel.add_widget(sub)
+
+        self._input = _dark_input(text=data.get("name") or "", hint_text="Nombre del juego",
+                                  multiline=False, size_hint=(1, None), height=dp(44))
+        self._input.bind(text=self._limit)
+        self._input.bind(on_text_validate=lambda *a: self._save())
+        panel.add_widget(self._input)
+
+        row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(44), spacing=dp(8))
+        row.add_widget(_dark_button("Guardar", (0.10, 0.62, 0.30, 1), self._save))
+        if has_custom:
+            row.add_widget(_dark_button("Original", (0.80, 0.45, 0.10, 1), self._restore))
+        row.add_widget(_dark_button("Cancelar", (0.30, 0.32, 0.38, 1), self.cancel))
+        panel.add_widget(row)
+        self.add_widget(panel)
+
+    def on_opened(self):
+        self.focus_later(self._input, select=True)
+
+    @staticmethod
+    def _limit(inst, value):
+        if len(value) > 40:
+            inst.text = value[:40]
+
+    def _save(self):
+        set_custom_name(self._data, self._input.text)
+        play_sound("Enter & Back.wav")
+        self.dismiss()
+
+    def _restore(self):
+        set_custom_name(self._data, "")
+        play_sound("Enter & Back.wav")
+        self.dismiss()
+
+
+def open_rename_dialog(host, data):
+    """Abre el cuadro para renombrar un juego. host = pantalla que lo muestra (necesita _root)."""
+    root = getattr(host, "_root", None)
+    if (root is None or not data or data.get("action") or data.get("fn")
+            or text_modal_open() or getattr(host, "_dlg", None) is not None):
+        return
+    play_sound("Enter & Back.wav")
+    NameDialog(data).open_in(host, root)
+
+
 class HomeScreen(CloseGameDialogMixin, Screen):
     game_sel = NumericProperty(0)
     dock_sel = NumericProperty(0)
@@ -2026,14 +2509,14 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         root.add_widget(self._con_icon)
 
         self._hints = Label(
-            text="(Y) Importar Apps    (A) Iniciar",
+            text="(Y) Importar Apps    (X) Renombrar    (A) Iniciar",
             font_size=dp(13),
             bold=True,
             color=TEXT_MAIN,
             halign="right",
             valign="middle",
             size_hint=(None, None),
-            size=(dp(460), dp(28)),
+            size=(dp(640), dp(28)),
         )
         self._hints.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._hints)
@@ -2071,6 +2554,7 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             rank = {k: i for i, k in enumerate(order)}
             combined.sort(key=lambda g: rank.get(_stat_key(g), 10 ** 6))  # estable: el resto conserva su orden
 
+        combined = [apply_custom_name(g) for g in combined]
         combined = combined[:HOME_APP_LIMIT] + [dict(DRAWER_TILE)]
         self._games_data = combined
         if select_first:
@@ -2080,7 +2564,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
 
         for g in self._games_data:
             t = GameTile(data=g)
-            t.bind(on_press=lambda tile=t: self._game_press(tile))
+            t.bind(on_press=lambda tile=t: self._tile_down(tile),
+                   on_release=lambda tile=t: self._tile_up(tile))
             self._gtiles.append(t)
             self.grid.add_widget(t)
 
@@ -2130,11 +2615,15 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         if not res or not app:
             return
         totals, active, now = res
-        app.config_data["playtime_ms"] = {k: v for k, v in totals.items() if v > 0}
+        old_totals = dict(app.config_data.get("playtime_ms") or {})
+        new_totals = {k: v for k, v in totals.items() if v > 0}
+        app.config_data["playtime_ms"] = new_totals
+        credit_profile_playtime(old_totals, new_totals)
         app.config_data["pt_active"] = active
         app.config_data["pt_cursor"] = now
         app.save_config()
         self._update_games()
+        refresh_profiles_screen()
         try:
             for nm in ("xmb", "ps5"):
                 if self.manager and self.manager.has_screen(nm):
@@ -2153,25 +2642,18 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         DOCK_H   = dp(84)
         TITLE_H  = dp(36)
 
-        if hasattr(self, "_avatar"):
-            self._avatar.pos = (dp(28), H - TOP_H + dp(8))
-            self._redraw_avatar()
-
+        # Arriba a la derecha, con jerarquía: hora + batería (lo principal) y,
+        # más chico y apagado, "fecha · temperatura" debajo.
+        right = W - dp(28)
         if hasattr(self, "_bat_w"):
-            self._bat_w.pos = (W - dp(50), H - TOP_H + dp(17))
+            self._bat_w.pos = (right - dp(28), H - TOP_H + dp(30))
             self._redraw_bat()
-        if hasattr(self, "_wifi_w"):
-            self._wifi_w.pos = (W - dp(82), H - TOP_H + dp(16))
-            self._redraw_wifi()
         if hasattr(self, "_clk"):
-            self._clk.pos = (W - dp(145), H - TOP_H + dp(14))
+            self._clk.pos = (right - dp(28) - dp(12) - self._clk.width, H - TOP_H + dp(26))
             self._clk.color = TEXT_MAIN
         if hasattr(self, "_date_lbl"):
-            self._date_lbl.pos = (W - dp(265), H - TOP_H + dp(14))
+            self._date_lbl.pos = (right - self._date_lbl.width, H - TOP_H + dp(8))
             self._date_lbl.color = TEXT_SUB
-        if hasattr(self, "_weather_lbl"):
-            self._weather_lbl.pos = (W - dp(365), H - TOP_H + dp(14))
-            self._weather_lbl.color = TEXT_MAIN
 
         # Tarjetas: se achican para que siempre quede lugar al titulo (nombre + horas jugadas)
         scroll_y = FOOTER_H + DOCK_H + dp(8)
@@ -2215,7 +2697,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             self._redraw_console_icon()
 
         if hasattr(self, "_hints"):
-            self._hints.pos = (W - dp(492), dp(8))
+            self._hints.pos = (W - dp(672), dp(8))
+            self._hints.text_size = self._hints.size
             self._hints.color = TEXT_MAIN
 
     def _apply_tile_size(self, sel):
@@ -2231,33 +2714,6 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         """Se llama desde Ajustes cuando se mueve el regulador de tamaño de tarjetas."""
         self._reflow()
         self._update_games()
-
-    def _redraw_avatar(self):
-        self._avatar.canvas.clear()
-        with self._avatar.canvas:
-            Color(*WHITE)
-            Ellipse(pos=(self._avatar.x - dp(2), self._avatar.y - dp(2)),
-                    size=(self._avatar.width + dp(4), self._avatar.height + dp(4)))
-            Color(*NYLW)
-            Ellipse(pos=self._avatar.pos, size=self._avatar.size)
-            cx = self._avatar.center_x
-            cy = self._avatar.center_y
-            Color(0.22, 0.12, 0.02, 1)
-            Ellipse(pos=(cx - dp(6), cy + dp(2)), size=(dp(4.5), dp(4.5)))
-            Ellipse(pos=(cx + dp(2), cy + dp(2)), size=(dp(4.5), dp(4.5)))
-            Line(points=[cx - dp(6), cy - dp(4), cx - dp(2), cy - dp(8), cx + dp(2), cy - dp(8), cx + dp(6), cy - dp(4)], width=dp(1.6))
-
-    def _redraw_wifi(self):
-        self._wifi_w.canvas.clear()
-        with self._wifi_w.canvas:
-            Color(*TEXT_MAIN)
-            Line(circle=(self._wifi_w.center_x, self._wifi_w.y + dp(3), dp(14)), width=dp(1.6),
-                 angle_start=25, angle_end=155)
-            Line(circle=(self._wifi_w.center_x, self._wifi_w.y + dp(3), dp(9)), width=dp(1.6),
-                 angle_start=30, angle_end=150)
-            Line(circle=(self._wifi_w.center_x, self._wifi_w.y + dp(3), dp(4)), width=dp(1.6),
-                 angle_start=35, angle_end=145)
-            Ellipse(pos=(self._wifi_w.center_x - dp(2), self._wifi_w.y), size=(dp(4), dp(4)))
 
     def _redraw_bat(self):
         self._bat_w.canvas.clear()
@@ -2282,80 +2738,60 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             RoundedRectangle(pos=(x + dp(27), y), size=(dp(7), dp(20)), radius=[0, dp(3), dp(3), 0])
 
     def _build_topbar(self, root, W, H):
-        TOP_H = dp(58)
-        self._avatar = Widget(size_hint=(None, None), size=(dp(42), dp(42)),
-                              pos=(dp(28), H - TOP_H + dp(8)))
-        self._redraw_avatar()
-        root.add_widget(self._avatar)
+        self._weather_txt = ""
 
-        self._weather_lbl = Label(
-            text="☀️ --°C",
-            font_size=dp(14),
+        self._clk = Label(
+            text="00:00",
+            font_size=dp(20),
             bold=True,
             color=TEXT_MAIN,
             size_hint=(None, None),
-            size=(dp(95), dp(24)),
+            size=(dp(84), dp(26)),
             halign="right",
             valign="middle"
         )
-        self._weather_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        root.add_widget(self._weather_lbl)
+        self._clk.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        root.add_widget(self._clk)
+
+        self._bat_w = Widget(size_hint=(None, None), size=(dp(30), dp(18)))
+        self._redraw_bat()
+        root.add_widget(self._bat_w)
 
         self._date_lbl = Label(
             text="",
-            font_size=dp(14),
-            bold=True,
+            font_size=dp(12),
             color=TEXT_SUB,
             size_hint=(None, None),
-            size=(dp(110), dp(24)),
+            size=(dp(260), dp(18)),
             halign="right",
             valign="middle"
         )
         self._date_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._date_lbl)
 
-        self._clk = Label(
-            text="00:00",
-            font_size=dp(18),
-            bold=True,
-            color=TEXT_MAIN,
-            size_hint=(None, None),
-            size=(dp(64), dp(24)),
-            halign="center",
-            valign="middle"
-        )
-        self._clk.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        root.add_widget(self._clk)
-
-        self._wifi_w = Widget(size_hint=(None, None), size=(dp(24), dp(20)))
-        self._redraw_wifi()
-
-        self._bat_w = Widget(size_hint=(None, None), size=(dp(30), dp(18)))
-        self._redraw_bat()
-
-        for w in [self._wifi_w, self._bat_w]:
-            root.add_widget(w)
-
         Clock.schedule_interval(self._tick, 1)
         Clock.schedule_interval(lambda dt: self._redraw_bat(), 30)
-        
+
         fetch_weather_data(self._update_weather_text)
         Clock.schedule_interval(lambda dt: fetch_weather_data(self._update_weather_text), 900)
         self._tick(0)
 
     def _update_weather_text(self, text):
-        if hasattr(self, "_weather_lbl"):
-            self._weather_lbl.text = text
+        # Solo el número: los emojis del clima no se dibujan bien con la fuente de Kivy.
+        m = re.search(r"(-?\d+)\s*°", text or "")
+        self._weather_txt = f"{m.group(1)}°C" if m else ""
+        self._tick(0)
 
     def _tick(self, dt):
         now = datetime.datetime.now()
         self._clk.text = now.strftime("%H:%M")
-        
+
         days = ["Lun.", "Mar.", "Mié.", "Jue.", "Vie.", "Sáb.", "Dom."]
         months = ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sep.", "oct.", "nov.", "dic."]
-        d_name = days[now.weekday()]
-        m_name = months[now.month - 1]
-        self._date_lbl.text = f"{d_name} {now.day} {m_name}"
+        parts = [f"{days[now.weekday()]} {now.day} {months[now.month - 1]}"]
+        if self._weather_txt:
+            parts.append(self._weather_txt)
+        self._date_lbl.text = "  ·  ".join(parts)
 
     def _build_dock(self, root, W, H):
         for d in DOCK:
@@ -2404,6 +2840,41 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         else:
             self._dock_tooltip.opacity = 0
 
+    # ── toque largo en una tarjeta = cambiar el nombre del juego ───────────
+    def _tile_down(self, tile):
+        self._lp_cancel()
+        self._lp_fired = False
+        if tile.data.get("action"):
+            return
+        self._lp_ev = Clock.schedule_once(lambda dt: self._tile_long(tile), 0.65)
+
+    def _tile_long(self, tile):
+        self._lp_ev = None
+        self._lp_fired = True
+        if tile in self._gtiles:
+            self.game_sel = self._gtiles.index(tile)
+        self._focus = "games"
+        self._update_games()
+        self._update_dock()
+        open_rename_dialog(self, tile.data)
+
+    def _tile_up(self, tile):
+        self._lp_cancel()
+        if getattr(self, "_lp_fired", False):
+            self._lp_fired = False
+            return
+        self._game_press(tile)
+
+    def _lp_cancel(self):
+        ev = getattr(self, "_lp_ev", None)
+        if ev is not None:
+            ev.cancel()
+            self._lp_ev = None
+
+    def _rename_selected(self):
+        if self._focus == "games" and self._gtiles:
+            open_rename_dialog(self, self._gtiles[self.game_sel].data)
+
     def _game_press(self, tile):
         play_sound("Run Title.wav")
         self.game_sel = self._gtiles.index(tile)
@@ -2414,9 +2885,7 @@ class HomeScreen(CloseGameDialogMixin, Screen):
 
     def _dock_press(self, icon):
         action = icon.data.get("action")
-        if action == "news":
-            play_sound("News.wav")
-        elif action == "quit":
+        if action == "quit":
             play_sound("Turn Off.wav")
             Clock.schedule_once(lambda dt: launch(icon.data), 0.5)
             return
@@ -2467,9 +2936,9 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         if not hasattr(self, "_hints"):
             return
         if get_running_game():
-            self._hints.text = "(Y) Importar    (A) Iniciar    (START) Cerrar juego"
+            self._hints.text = "(Y) Importar    (X) Renombrar    (A) Iniciar    (START) Cerrar juego"
         else:
-            self._hints.text = "(Y) Importar Apps    (A) Iniciar"
+            self._hints.text = "(Y) Importar Apps    (X) Renombrar    (A) Iniciar"
 
     def _activate_selected(self):
         if self._focus == "games" and self._gtiles:
@@ -2478,6 +2947,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             launch(self._dicons[self.dock_sel].data)
 
     def _key(self, window, key, scancode, codepoint, modifier):
+        if text_modal_open():
+            return False
         if self.manager and self.manager.current != "home":
             return False
 
@@ -2506,6 +2977,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             self._activate_selected()
         elif key in (ord('y'), 1073741921):
             launch({"action": "import_apps"})
+        elif key == ord('x'):
+            self._rename_selected()
         elif key in (ord('q'), 1073741939):
             if self._focus == "games" and self._gtiles:
                 self.game_sel = max(self.game_sel - 3, 0)
@@ -2522,6 +2995,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        if text_modal_open():
+            return
         buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "home":
             return
@@ -2543,6 +3018,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             self._nav_up()
         elif buttonid == 3:
             launch({"action": "import_apps"})
+        elif buttonid == 2:
+            self._rename_selected()
         elif buttonid == 4:
             if self._focus == "games" and self._gtiles:
                 self.game_sel = max(self.game_sel - 3, 0)
@@ -2561,6 +3038,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             self._nav_right()
 
     def _joy_hat(self, window, stickid, hatid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "home":
             return
         x, y = value
@@ -2580,6 +3059,8 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             self._nav_down()
 
     def _joy_axis(self, window, stickid, axisid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "home":
             return
         norm = value / 32768.0 if abs(value) > 1.5 else float(value)
@@ -2857,6 +3338,10 @@ def xmb_draw_glyph(group, kind, cx, cy, s):
         for k, yy in enumerate((0.18, 0.04, -0.10, -0.24)):
             xe = 0.22 if k < 1 else 0.24
             _xmb_stroke(group, [cx - s * 0.26, cy + s * yy, cx + s * xe, cy + s * yy], w * 0.8)
+    elif kind == "profile":
+        _xmb_stroke_circle(group, cx, cy + s * 0.16, s * 0.17, w)
+        _xmb_stroke(group, [cx - s * 0.34, cy - s * 0.36, cx - s * 0.30, cy - s * 0.14, cx - s * 0.12, cy - s * 0.05,
+                            cx + s * 0.12, cy - s * 0.05, cx + s * 0.30, cy - s * 0.14, cx + s * 0.34, cy - s * 0.36], w)
     elif kind == "pad":
         xmb_draw_glyph(group, "game", cx, cy, s)
     elif kind == "theme":
@@ -3192,9 +3677,10 @@ class XmbScreen(CloseGameDialogMixin, Screen):
                  "fn": lambda: self._system("bluetooth")},
                 {"name": "eShop", "sub": "Ports de PC a Android", "xmb_glyph": "store",
                  "fn": lambda: self._open_screen("eshop")},
-                sys_pkg("Noticias", "Google Noticias", "news", "com.google.android.apps.magazines", "news"),
             ]},
             {"id": "system", "name": "Sistema", "glyph": "power", "items": [
+                {"name": "Perfiles", "sub": "Tu perfil, foto y logros", "xmb_glyph": "profile",
+                 "fn": lambda: self._open_screen("profiles")},
                 {"name": "Importar apps", "sub": "Elegí qué apps aparecen en Juegos", "xmb_glyph": "import",
                  "fn": lambda: launch({"action": "import_apps"})},
                 {"name": "Probar mando", "sub": "Botones y sticks", "xmb_glyph": "pad",
@@ -3230,6 +3716,7 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         if order:
             rank = {k: i for i, k in enumerate(order)}
             combined.sort(key=lambda g: rank.get(_stat_key(g), 10 ** 6))
+        combined = [apply_custom_name(g) for g in combined]
         ptm = cfg.get("playtime_ms") or {}
         for g in combined:
             ms = ptm.get(_stat_key(g), 0)
@@ -3452,6 +3939,13 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         self._sel[cid] = new
         self._layout_items(animate=True)
 
+    def _rename_current(self):
+        try:
+            it = self._cur_items()[self._sel_idx()]
+        except Exception:
+            return
+        open_rename_dialog(self, it)
+
     def _go_games(self):
         for i, c in enumerate(self._cats):
             if c["id"] == "game" and i != self._cs:
@@ -3459,6 +3953,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
                 return
 
     def _key(self, window, key, scancode, codepoint, modifier):
+        if text_modal_open():
+            return False
         if self.manager and self.manager.current != "xmb":
             return False
         if self._dlg is not None:
@@ -3485,6 +3981,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self._activate()
         elif key in (ord('y'), 1073741921):
             launch({"action": "import_apps"})
+        elif key == ord('x'):
+            self._rename_current()
         elif key in (ord('q'), 1073741939):
             self._move_item(-5)
         elif key in (ord('e'), 1073741940):
@@ -3496,6 +3994,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        if text_modal_open():
+            return
         buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "xmb":
             return
@@ -3517,6 +4017,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self._go_games()
         elif buttonid == 3:
             launch({"action": "import_apps"})
+        elif buttonid == 2:
+            self._rename_current()
         elif buttonid == 4:
             self._move_item(-5)
         elif buttonid == 5:
@@ -3531,6 +4033,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self._move_cat(+1)
 
     def _joy_hat(self, window, stickid, hatid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "xmb":
             return
         x, y = value
@@ -3550,6 +4054,8 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self._move_item(+1)
 
     def _joy_axis(self, window, stickid, axisid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "xmb":
             return
         norm = value / 32768.0 if abs(value) > 1.5 else float(value)
@@ -3608,7 +4114,7 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self._clock_ev = None
 
     def _refresh_hints(self):
-        self._hints.text = ("(A) Abrir   (Y) Importar" + ("   (START) Cerrar juego" if get_running_game() else ""))
+        self._hints.text = ("(A) Abrir   (Y) Importar   (X) Renombrar" + ("   (START) Cerrar juego" if get_running_game() else ""))
         self._hints.texture_update()
         W, H = Window.size
         self._hints.pos = (W - self._hints.width - H * 0.05, H * 0.035)
@@ -3702,6 +4208,8 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
                     "fn": lambda: (play_sound("Error.wav") if is_pc_mode()
                                    else launch({"name": name, "pkg": pkg, "icon": "android_app"}))}
         return [
+            {"name": "Perfiles", "sub": "Tu perfil, foto y logros", "xmb_glyph": "profile",
+             "fn": lambda: self._open_screen("profiles")},
             {"name": "Capturas", "sub": "Capturas de pantalla", "xmb_glyph": "photo",
              "fn": lambda: self._open_screen("captures")},
             pkg_item("Galería", "Fotos del teléfono", "com.google.android.apps.photos"),
@@ -4052,7 +4560,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
     def _refresh_hints(self, g=None):
         g = g or self._g()
         lab = CTRL_LABELS.get(_JOY["type"], CTRL_LABELS["generic"])
-        txt = f"({lab['a']}) Abrir   ({lab['y']}) Importar   ({lab['lb']}/{lab['rb']}) Pestañas"
+        txt = f"({lab['a']}) Abrir   ({lab['y']}) Importar   ({lab['x']}) Renombrar   ({lab['lb']}/{lab['rb']}) Pestañas"
         if get_running_game():
             txt += f"   ({lab['start']}) Cerrar juego"
         H, W = g["H"], g["W"]
@@ -4174,11 +4682,18 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         set_launcher_theme(self.manager, nxt)
         self.manager.current = home_screen_name()
 
+    def _rename_current(self):
+        if self._tab != 0:
+            return
+        open_rename_dialog(self, self._cur_item())
+
     def _import(self):
         launch({"action": "import_apps"})
 
     # ── teclado y mando ──────────────────────────────────────────────────
     def _key(self, window, key, scancode, codepoint, modifier):
+        if text_modal_open():
+            return False
         if self.manager and self.manager.current != "ps5":
             return False
         if self._dlg is not None:
@@ -4205,6 +4720,8 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
             self._activate()
         elif key in (ord('y'), 1073741921):
             self._import()
+        elif key == ord('x'):
+            self._rename_current()
         elif key in (ord('q'), 1073741939):
             self._set_tab(0)
         elif key in (ord('e'), 1073741940):
@@ -4216,6 +4733,8 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         return True
 
     def _joy_down(self, window, stickid, buttonid):
+        if text_modal_open():
+            return
         buttonid = joy_canon(buttonid)
         if self.manager and self.manager.current != "ps5":
             return
@@ -4235,8 +4754,10 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
             self._activate()
         elif buttonid == 1:
             self._back()
-        elif buttonid == 3 or buttonid == 2:
+        elif buttonid == 3:
             self._import()
+        elif buttonid == 2:
+            self._rename_current()
         elif buttonid == 4:
             self._set_tab(0)
         elif buttonid == 5:
@@ -4251,6 +4772,8 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
             self._move(+1)
 
     def _joy_hat(self, window, stickid, hatid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "ps5":
             return
         x, y = value
@@ -4270,6 +4793,8 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
             self._down()
 
     def _joy_axis(self, window, stickid, axisid, value):
+        if text_modal_open():
+            return
         if self.manager and self.manager.current != "ps5":
             return
         norm = value / 32768.0 if abs(value) > 1.5 else float(value)
@@ -5427,7 +5952,7 @@ class AppDrawerScreen(_GridScreen):
                 continue
             if base:
                 seen.add(base)
-            out.append(g)
+            out.append(apply_custom_name(g))
         out.sort(key=lambda g: (g.get("name") or "").lower())
         return out
 
@@ -6444,6 +6969,556 @@ class SettingsScreen(Screen):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# PERFILES: avatar, editor y pantalla con logros
+# ─────────────────────────────────────────────────────────────────────────────
+
+AVATAR_COLORS = [NBLU, NORG, NGRN, (0.56, 0.40, 0.92, 1), NRED, (0.95, 0.35, 0.65, 1)]
+_PHOTO_TEX = {}
+
+
+def _profile_photo_texture(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        key = (path, os.path.getmtime(path))
+        tex = _PHOTO_TEX.get(key)
+        if tex is None:
+            tex = CoreImage(path).texture
+            _PHOTO_TEX[key] = tex
+        return tex
+    except Exception:
+        return None
+
+
+def _mk_label(text="", size=14, color=None, bold=False, halign="left", valign="middle", height=None):
+    kw = {}
+    if height is not None:
+        kw.update(size_hint_y=None, height=height)
+    lab = Label(text=text, font_size=dp(size), bold=bold, color=color or TEXT_MAIN,
+                halign=halign, valign=valign, **kw)
+    lab.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+    return lab
+
+
+class ProfileAvatar(ButtonBehavior, FloatLayout):
+    """Foto de perfil redonda. Sin foto muestra la inicial del nombre sobre un color."""
+
+    def __init__(self, photo="", name="", ring=None, **kw):
+        super().__init__(**kw)
+        self._photo = photo or ""
+        self._name = name or ""
+        self._ring = ring
+        self._lbl = Label(text="", bold=True, color=WHITE, size_hint=(None, None))
+        self.add_widget(self._lbl)
+        self.bind(pos=self._redraw, size=self._redraw)
+        self._redraw()
+
+    def set(self, photo=None, name=None):
+        if photo is not None:
+            self._photo = photo
+        if name is not None:
+            self._name = name
+        self._redraw()
+
+    def _redraw(self, *a):
+        self.canvas.before.clear()
+        d = min(self.width, self.height)
+        if d <= 1:
+            return
+        cx, cy = self.center
+        r = d / 2.0
+        tex = _profile_photo_texture(self._photo)
+        inner = d
+        with self.canvas.before:
+            if self._ring is not None:
+                Color(*self._ring)
+                Ellipse(pos=(cx - r, cy - r), size=(d, d))
+                inner = d - dp(5)
+            ir = inner / 2.0
+            if tex is not None:
+                Color(1, 1, 1, 1)
+                Ellipse(texture=_cover_region(tex, 1.0), pos=(cx - ir, cy - ir), size=(inner, inner))
+            else:
+                seed = sum(ord(c) for c in (self._name or "?"))
+                Color(*AVATAR_COLORS[seed % len(AVATAR_COLORS)])
+                Ellipse(pos=(cx - ir, cy - ir), size=(inner, inner))
+        nm = (self._name or "").strip()
+        self._lbl.text = nm[:1].upper() if nm else "?"
+        self._lbl.opacity = 0 if tex is not None else 1
+        self._lbl.font_size = inner * 0.46
+        self._lbl.size = (inner, inner)
+        self._lbl.center = (cx, cy)
+
+
+class _Card(BoxLayout):
+    """Tarjeta con esquinas redondeadas que sigue el tema claro/oscuro."""
+
+    def __init__(self, tone=0, **kw):
+        super().__init__(**kw)
+        self._tone = tone
+        self.bind(pos=self._paint, size=self._paint)
+        self._paint()
+
+    def _paint(self, *a):
+        self.canvas.before.clear()
+        with self.canvas.before:
+            if self._tone == 0:
+                Color(0, 0, 0, 0.10)
+                RoundedRectangle(pos=(self.x + dp(1), self.y - dp(2)), size=self.size, radius=[dp(10)])
+                Color(*CARD_BG)
+            else:
+                Color(*BG)
+            RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(10) if self._tone == 0 else dp(8)])
+
+
+class _Medal(FloatLayout):
+    def __init__(self, text, tier, **kw):
+        super().__init__(size_hint=(None, None), size=(dp(46), dp(46)), **kw)
+        self._tier = tier
+        self.add_widget(Label(text=text, bold=True, font_size=dp(13 if len(text) < 4 else 11),
+                              color=(0.12, 0.12, 0.12, 1), size_hint=(1, 1), pos_hint={"x": 0, "y": 0}))
+        self.bind(pos=self._paint, size=self._paint)
+        self._paint()
+
+    def _paint(self, *a):
+        self.canvas.before.clear()
+        col = TIER_COLORS.get(self._tier, TIER_COLORS["Bronce"])
+        cx, cy = self.center
+        r = min(self.width, self.height) / 2.0
+        with self.canvas.before:
+            Color(0, 0, 0, 0.18)
+            Ellipse(pos=(cx - r + dp(1), cy - r - dp(1.5)), size=(r * 2, r * 2))
+            Color(*col)
+            Ellipse(pos=(cx - r, cy - r), size=(r * 2, r * 2))
+            Color(1, 1, 1, 0.45)
+            Line(circle=(cx, cy, r * 0.80), width=dp(1.3))
+
+
+class BadgeRow(_Card):
+    """Una fila de la lista de logros: medalla + 'Jugaste 5 horas a Batman' + nivel."""
+
+    def __init__(self, badge, **kw):
+        super().__init__(tone=1, orientation="horizontal", size_hint_y=None, height=dp(60),
+                         padding=[dp(10), dp(7)], spacing=dp(12), **kw)
+        self.add_widget(_Medal(badge["medal"], badge["tier"]))
+        col = BoxLayout(orientation="vertical", spacing=dp(2))
+        t = _mk_label(badge["title"], 14, TEXT_MAIN, True)
+        t.shorten = True
+        t.shorten_from = "right"
+        s = _mk_label(badge["sub"], 12, TEXT_SUB)
+        s.shorten = True
+        s.shorten_from = "right"
+        col.add_widget(t)
+        col.add_widget(s)
+        self.add_widget(col)
+
+
+class ProfileEditDialog(TextModal):
+    """Crear o editar un perfil: foto, nombre y descripción."""
+
+    def __init__(self, profile, on_save, on_delete=None, is_new=False, **kw):
+        super().__init__(**kw)
+        profile = profile or {}
+        self._on_save = on_save
+        self._on_delete = on_delete
+        self._photo = profile.get("photo") or ""
+        self._orig_photo = self._photo
+        self._del_armed = False
+        self._saved = False
+
+        panel = _modal_panel(min(dp(540), Window.width * 0.94), dp(290))
+        self._title = Label(text="Nuevo perfil" if is_new else "Editar perfil", font_size=dp(19), bold=True,
+                            color=(1, 1, 1, 1), size_hint=(1, None), height=dp(28))
+        panel.add_widget(self._title)
+
+        top = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(72), spacing=dp(12))
+        self._avatar = ProfileAvatar(photo=self._photo, name=profile.get("name") or "", ring=SEL_CYAN,
+                                     size_hint=(None, None), size=(dp(72), dp(72)))
+        top.add_widget(self._avatar)
+        col = BoxLayout(orientation="vertical", spacing=dp(6))
+        col.add_widget(_dark_button("Elegir foto", (0.04, 0.55, 0.75, 1), self._pick_photo))
+        col.add_widget(_dark_button("Quitar foto", (0.30, 0.32, 0.38, 1), self._clear_photo))
+        top.add_widget(col)
+        panel.add_widget(top)
+
+        self._name = _dark_input(text=profile.get("name") or "", hint_text="Nombre", multiline=False,
+                                 size_hint=(1, None), height=dp(42))
+        self._name.bind(text=self._on_name)
+        self._name.bind(on_text_validate=lambda *a: setattr(self._bio, "focus", True))
+        panel.add_widget(self._name)
+
+        self._bio = _dark_input(text=profile.get("bio") or "", hint_text="Descripción (opcional)",
+                                multiline=True, size_hint=(1, None), height=dp(56))
+        self._bio.bind(text=self._on_bio)
+        panel.add_widget(self._bio)
+
+        row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(42), spacing=dp(8))
+        row.add_widget(_dark_button("Guardar", (0.10, 0.62, 0.30, 1), self._save))
+        row.add_widget(_dark_button("Cancelar", (0.30, 0.32, 0.38, 1), self.cancel))
+        self._del_btn = None
+        if on_delete is not None:
+            self._del_btn = _dark_button("Eliminar", (0.62, 0.20, 0.22, 1), self._delete)
+            row.add_widget(self._del_btn)
+        panel.add_widget(row)
+        self.add_widget(panel)
+
+    def on_opened(self):
+        self.focus_later(self._name)
+
+    # ── campos ────────────────────────────────────────────────────────────
+    def _on_name(self, inst, value):
+        if len(value) > PROFILE_NAME_MAX:
+            inst.text = value[:PROFILE_NAME_MAX]
+            return
+        self._avatar.set(name=value)
+
+    def _on_bio(self, inst, value):
+        if len(value) > PROFILE_BIO_MAX:
+            inst.text = value[:PROFILE_BIO_MAX]
+
+    def _warn(self, text):
+        self._title.text = text
+        self._title.color = (1.0, 0.55, 0.45, 1)
+
+    # ── foto ──────────────────────────────────────────────────────────────
+    def _pick_photo(self):
+        pick_xmb_background(self._photo_done, prefix="profile", max_dim=640)
+
+    def _photo_done(self, path, err):
+        if path:
+            self._drop_unsaved_photo()
+            self._photo = path
+            self._avatar.set(photo=path)
+        elif err:
+            self._warn(str(err)[:60])
+
+    def _clear_photo(self):
+        self._drop_unsaved_photo()
+        self._photo = ""
+        self._avatar.set(photo="")
+
+    def _drop_unsaved_photo(self):
+        """Borra la foto elegida en este cuadro si todavía no se guardó (la original no se toca)."""
+        if self._photo and self._photo != self._orig_photo:
+            _remove_profile_photo(self._photo)
+
+    # ── botones ───────────────────────────────────────────────────────────
+    def _save(self):
+        name = " ".join(self._name.text.split())[:PROFILE_NAME_MAX]
+        if not name:
+            self._warn("Poné un nombre para el perfil")
+            return
+        bio = " ".join(self._bio.text.split())[:PROFILE_BIO_MAX]
+        self._saved = True
+        self._on_save(name, bio, self._photo)
+        self.dismiss()
+
+    def _delete(self):
+        if not self._del_armed:
+            self._del_armed = True
+            self._del_btn.text = "¿Seguro? Tocá de nuevo"
+            self._del_btn.background_color = (0.85, 0.20, 0.25, 1)
+            Clock.schedule_once(self._disarm, 3.0)
+            return
+        self._saved = True
+        self._on_delete()
+        self.dismiss()
+
+    def _disarm(self, dt):
+        if self._del_btn is not None and self.parent is not None:
+            self._del_armed = False
+            self._del_btn.text = "Eliminar"
+            self._del_btn.background_color = (0.62, 0.20, 0.22, 1)
+
+    def on_closed(self):
+        if not self._saved:
+            self._drop_unsaved_photo()
+
+
+class ProfilesScreen(Screen):
+    """Perfil del jugador: foto, nombre, descripción y logros por horas jugadas."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._root = None
+        self._dlg = None
+        self._cards = []
+        self._build()
+        Window.bind(on_key_down=self._key, on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat)
+
+    # ── construcción ──────────────────────────────────────────────────────
+    def _build(self):
+        root = FloatLayout()
+        self._root = root
+        with root.canvas.before:
+            self._bg_col = Color(*BG)
+            self._bg = Rectangle(pos=root.pos, size=root.size)
+        root.bind(pos=lambda *a: setattr(self._bg, "pos", root.pos),
+                  size=lambda *a: setattr(self._bg, "size", root.size))
+
+        main = BoxLayout(orientation="vertical", size_hint=(1, 1),
+                         padding=[dp(22), dp(14), dp(22), dp(10)], spacing=dp(10))
+
+        # barra superior: título, selector de perfiles, Editar y Volver
+        top = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(48), spacing=dp(10))
+        self._title = _mk_label("Perfiles", 20, TEXT_MAIN, True)
+        self._title.size_hint_x = None
+        self._title.width = dp(104)
+        top.add_widget(self._title)
+        self._strip = BoxLayout(orientation="horizontal", spacing=dp(6))
+        top.add_widget(self._strip)
+        btn_edit = Button(text="Editar", size_hint=(None, 1), width=dp(104), background_normal="",
+                          background_color=NGRN, color=WHITE, bold=True)
+        btn_edit.bind(on_release=lambda *a: self._edit())
+        top.add_widget(btn_edit)
+        btn_back = Button(text="(B) Volver", size_hint=(None, 1), width=dp(124), background_normal="",
+                          background_color=SEL_CYAN, color=WHITE, bold=True)
+        btn_back.bind(on_release=lambda *a: self._go_back())
+        top.add_widget(btn_back)
+        main.add_widget(top)
+
+        body = BoxLayout(orientation="horizontal", spacing=dp(14))
+
+        # tarjeta del perfil (para mostrarle a los amigos)
+        left = _Card(orientation="vertical", size_hint=(0.36, 1), padding=dp(14), spacing=dp(6))
+        box = AnchorLayout(anchor_x="center", anchor_y="center", size_hint=(1, None), height=dp(100))
+        self._avatar = ProfileAvatar(size_hint=(None, None), size=(dp(92), dp(92)), ring=SEL_CYAN)
+        box.add_widget(self._avatar)
+        left.add_widget(box)
+        self._name_lbl = _mk_label("", 21, TEXT_MAIN, True, "center", height=dp(30))
+        self._name_lbl.shorten = True
+        left.add_widget(self._name_lbl)
+        self._bio_lbl = _mk_label("", 13, TEXT_SUB, False, "center", "top")
+        left.add_widget(self._bio_lbl)
+        self._stats_lbl = _mk_label("", 12, TEXT_MAIN, True, "center", height=dp(36))
+        left.add_widget(self._stats_lbl)
+        body.add_widget(left)
+
+        # logros
+        right = _Card(orientation="vertical", size_hint=(0.64, 1), padding=dp(14), spacing=dp(8))
+        self._badges_title = _mk_label("Logros", 17, TEXT_MAIN, True, height=dp(26))
+        right.add_widget(self._badges_title)
+        self._perm_btn = Button(text="Activar tiempo de juego (permiso de uso)", size_hint=(1, None), height=0,
+                                opacity=0, disabled=True, background_normal="", background_color=NORG,
+                                color=WHITE, bold=True)
+        self._perm_btn.bind(on_release=lambda *a: request_usage_access())
+        right.add_widget(self._perm_btn)
+        self._scroll = ScrollView(size_hint=(1, 1), bar_width=dp(3), do_scroll_x=False)
+        self._list = GridLayout(cols=1, spacing=dp(6), size_hint_y=None)
+        self._list.bind(minimum_height=self._list.setter("height"))
+        self._scroll.add_widget(self._list)
+        right.add_widget(self._scroll)
+        body.add_widget(right)
+        self._cards = [left, right]
+        main.add_widget(body)
+
+        self._hints = _mk_label("", 12, TEXT_SUB, False, "center", height=dp(20))
+        main.add_widget(self._hints)
+
+        root.add_widget(main)
+        self.add_widget(root)
+        self.refresh()
+
+    # ── contenido ─────────────────────────────────────────────────────────
+    def refresh(self):
+        p = get_active_profile()
+        if not p:
+            return
+        badges = compute_badges(p)
+        total_ms, games = profile_stats(p)
+        self._avatar.set(photo=p.get("photo") or "", name=p.get("name") or "")
+        self._name_lbl.text = p.get("name") or "Jugador"
+        self._name_lbl.color = TEXT_MAIN
+        self._bio_lbl.text = p.get("bio") or "Sin descripción todavía. Tocá Editar para agregar una."
+        self._bio_lbl.color = TEXT_SUB
+        horas = format_playtime(total_ms) if total_ms >= 60000 else "0 min"
+        self._stats_lbl.text = f"{horas} jugadas\n{games} {'juego' if games == 1 else 'juegos'} · {len(badges)} {'logro' if len(badges) == 1 else 'logros'}"
+        self._stats_lbl.color = TEXT_MAIN
+        self._title.color = TEXT_MAIN
+        self._badges_title.color = TEXT_MAIN
+        self._hints.color = TEXT_SUB
+        multi = len(get_profiles()) > 1
+        self._hints.text = ("(LB/RB) Cambiar perfil    " if multi else "") + "(A) Editar    (Y) Nuevo perfil    (B) Volver"
+        self._rebuild_strip(p)
+        self._fill_badges(badges)
+
+    def _rebuild_strip(self, active):
+        self._strip.clear_widgets()
+        profs = get_profiles()
+        for p in profs:
+            on = p.get("id") == active.get("id")
+            d = dp(42) if on else dp(34)
+            wrap = AnchorLayout(anchor_x="center", anchor_y="center", size_hint=(None, 1), width=dp(46))
+            av = ProfileAvatar(photo=p.get("photo") or "", name=p.get("name") or "",
+                               ring=SEL_CYAN if on else None, size_hint=(None, None), size=(d, d))
+            av.bind(on_release=lambda inst, pid=p.get("id"): self._select(pid))
+            wrap.add_widget(av)
+            self._strip.add_widget(wrap)
+        if len(profs) < MAX_PROFILES:
+            wrap = AnchorLayout(anchor_x="center", anchor_y="center", size_hint=(None, 1), width=dp(46))
+            b = Button(text="+", font_size=dp(20), bold=True, size_hint=(None, None), size=(dp(34), dp(34)),
+                       background_normal="", background_color=(0.55, 0.58, 0.65, 1), color=WHITE)
+            b.bind(on_release=lambda *a: self._new())
+            wrap.add_widget(b)
+            self._strip.add_widget(wrap)
+        self._strip.add_widget(Widget())
+
+    def _set_perm_visible(self, show):
+        self._perm_btn.height = dp(38) if show else 0
+        self._perm_btn.opacity = 1 if show else 0
+        self._perm_btn.disabled = not show
+
+    def _fill_badges(self, badges):
+        self._list.clear_widgets()
+        perm_missing = (not IS_PC) and (not usage_access_granted())
+        self._set_perm_visible(perm_missing)
+        if badges:
+            for b in badges:
+                self._list.add_widget(BadgeRow(b))
+        else:
+            if IS_PC:
+                msg = "El tiempo de juego solo se mide en Android, por eso en PC no hay logros por horas."
+            elif perm_missing:
+                msg = "Activá el permiso de uso para que NXDeck cuente tus horas y puedas ganar logros."
+            else:
+                msg = "Todavía no ganaste logros. Jugá una hora a cualquier juego y aparece el primero."
+            self._list.add_widget(_mk_label(msg, 13, TEXT_SUB, False, "center", "middle", height=dp(110)))
+        self._scroll.scroll_y = 1
+
+    # ── acciones ──────────────────────────────────────────────────────────
+    def _select(self, pid):
+        p = get_active_profile()
+        if p and p.get("id") == pid:
+            return
+        play_sound("moverse entre tarjetas.wav")
+        set_active_profile(pid)
+        self.refresh()
+
+    def _cycle(self, delta):
+        profs = get_profiles()
+        if len(profs) < 2:
+            return
+        cur = get_active_profile()
+        ids = [p.get("id") for p in profs]
+        i = ids.index(cur.get("id")) if cur and cur.get("id") in ids else 0
+        self._select(ids[(i + delta) % len(ids)])
+
+    def _edit(self):
+        p = get_active_profile()
+        if not p or text_modal_open() or self._dlg is not None:
+            return
+        play_sound("Enter & Back.wav")
+        pid = p.get("id")
+        can_delete = len(get_profiles()) > 1
+        ProfileEditDialog(p, on_save=lambda n, b, ph: self._saved(pid, n, b, ph),
+                          on_delete=(lambda: self._deleted(pid)) if can_delete else None).open_in(self, self._root)
+
+    def _new(self):
+        if text_modal_open() or self._dlg is not None:
+            return
+        if len(get_profiles()) >= MAX_PROFILES:
+            play_sound("Error.wav")
+            return
+        play_sound("Enter & Back.wav")
+        ProfileEditDialog({}, on_save=self._created, is_new=True).open_in(self, self._root)
+
+    def _saved(self, pid, name, bio, photo):
+        update_profile(pid, name, bio, photo)
+        self.refresh()
+
+    def _created(self, name, bio, photo):
+        create_profile(name, bio, photo)
+        self.refresh()
+
+    def _deleted(self, pid):
+        delete_profile(pid)
+        self.refresh()
+
+    def _scroll_by(self, delta):
+        self._scroll.scroll_y = max(0.0, min(1.0, self._scroll.scroll_y + delta))
+
+    def _go_back(self):
+        play_sound("Enter & Back.wav")
+        if self.manager:
+            self.manager.current = home_screen_name()
+
+    # ── teclado y mando ───────────────────────────────────────────────────
+    def _key(self, window, key, scancode, codepoint, modifier):
+        if self.manager and self.manager.current != "profiles":
+            return False
+        if text_modal_open():
+            return False
+        if key in (27, 1073741924):
+            self._go_back()
+        elif key in (276, ord('a'), 1073741930, ord('q'), 1073741939):
+            self._cycle(-1)
+        elif key in (275, ord('d'), 1073741931, ord('e'), 1073741940):
+            self._cycle(+1)
+        elif key in (13, ord('z'), ord(' '), 1073741925):
+            self._edit()
+        elif key in (ord('y'), 1073741921):
+            self._new()
+        elif key in (273, ord('w'), 1073741928):
+            self._scroll_by(+0.25)
+        elif key in (274, ord('s'), 1073741929):
+            self._scroll_by(-0.25)
+        else:
+            return False
+        return True
+
+    def _joy_down(self, window, stickid, buttonid):
+        buttonid = joy_canon(buttonid)
+        if self.manager and self.manager.current != "profiles":
+            return
+        if text_modal_open():
+            return
+        if buttonid == 1:
+            self._go_back()
+        elif buttonid == 0:
+            self._edit()
+        elif buttonid == 3:
+            self._new()
+        elif buttonid in (4, 13):
+            self._cycle(-1)
+        elif buttonid in (5, 14):
+            self._cycle(+1)
+        elif buttonid == 11:
+            self._scroll_by(+0.25)
+        elif buttonid == 12:
+            self._scroll_by(-0.25)
+
+    def _joy_hat(self, window, stickid, hatid, value):
+        if self.manager and self.manager.current != "profiles":
+            return
+        if text_modal_open():
+            return
+        x, y = value
+        if x < 0:
+            self._cycle(-1)
+        elif x > 0:
+            self._cycle(+1)
+        if y > 0:
+            self._scroll_by(+0.25)
+        elif y < 0:
+            self._scroll_by(-0.25)
+
+    # ── ciclo de vida ─────────────────────────────────────────────────────
+    def apply_theme(self):
+        self._bg_col.rgba = BG
+        for c in self._cards:
+            c._paint()
+        self.refresh()
+
+    def on_enter(self):
+        play_sound("enter-User.wav")
+        self.refresh()
+        try:
+            self.manager.get_screen("home").refresh_playtime()   # suma las horas nuevas antes de mostrar los logros
+        except Exception:
+            pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # PANTALLA DE BOOT (Animación de Inicio)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -7069,6 +8144,9 @@ class SwitchLauncherApp(App):
             "tile_scale": 0.0,
             "controller_profiles": {},
             "controller_types": {},
+            "custom_names": {},
+            "profiles": [],
+            "active_profile": "",
         }
         try:
             with open(self._config_path(), "r", encoding="utf-8") as f:
@@ -7089,7 +8167,7 @@ class SwitchLauncherApp(App):
 
     def refresh_screens(self):
         try:
-            for name in ("home", "xmb", "ps5", "settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures"):
+            for name in ("home", "xmb", "ps5", "settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures", "profiles"):
                 if not self.root.has_screen(name):
                     continue
                 s = self.root.get_screen(name)
@@ -7099,7 +8177,7 @@ class SwitchLauncherApp(App):
             pass
 
     def handle_action(self, action, data=None):
-        if action in ("settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures"):
+        if action in ("settings", "controller_test", "import_apps", "eshop", "app_drawer", "captures", "profiles"):
             try:
                 self.root.current = action
                 return True
@@ -7193,6 +8271,7 @@ class SwitchLauncherApp(App):
 
     def build(self):
         self.load_config()
+        ensure_default_profile()
         apply_theme_from_config()
         refresh_controller()
         Clock.schedule_interval(lambda dt: poll_controller(), 5)
@@ -7209,6 +8288,7 @@ class SwitchLauncherApp(App):
         sm.add_widget(EshopScreen(name="eshop"))
         sm.add_widget(AppDrawerScreen(name="app_drawer"))
         sm.add_widget(CapturesScreen(name="captures"))
+        sm.add_widget(ProfilesScreen(name="profiles"))
         sm.current = "boot"
         return sm
 
