@@ -83,6 +83,17 @@ jobs:
       - name: Compilar APK debug
         run: buildozer -v android debug
 
+      # Gradle puede ignorar ~/.android en GitHub, así que se vuelve a firmar el APK
+      - name: Firmar con la clave estable
+        run: |
+          SIGNER=$(find ~/.buildozer -type f -name apksigner | sort -V | tail -1)
+          for apk in bin/*.apk; do
+            "$SIGNER" sign --ks ~/.android/debug.keystore --ks-key-alias androiddebugkey \
+              --ks-pass pass:android --key-pass pass:android "$apk"
+            "$SIGNER" verify --print-certs "$apk" | grep SHA-256
+          done
+          rm -f bin/*.idsig
+
       - name: Subir APK
         uses: actions/upload-artifact@v4
         with:
