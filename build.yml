@@ -1,0 +1,98 @@
+name: Build NXDeck APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Dependencias del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git zip unzip autoconf automake libtool libltdl-dev pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake \
+            libffi-dev libssl-dev build-essential ccache
+
+      - name: Buildozer
+        run: |
+          python -m pip install --upgrade pip
+          pip install "buildozer==1.5.0" "cython==0.29.36" virtualenv
+
+      - name: Cache SDK/NDK (~/.buildozer)
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-global-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-global-
+
+      - name: Cache build del proyecto (.buildozer)
+        uses: actions/cache@v4
+        with:
+          path: .buildozer
+          key: buildozer-local-v2-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-local-v2-
+
+      - name: Calcular y aplicar la versión
+        run: |
+          VERSION="0.8.${{ github.run_number }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          sed -i -E "s/^CURRENT_VERSION = \"[^\"]*\"/CURRENT_VERSION = \"$VERSION\"/" main.py
+          sed -i -E "s/^version = .*/version = $VERSION/" buildozer.spec
+          grep -q "^CURRENT_VERSION = \"$VERSION\"" main.py
+          grep -q "^version = $VERSION$" buildozer.spec
+
+      - name: Clave de firma estable
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Falta el secret DEBUG_KEYSTORE_B64 (ver README)"
+            exit 1
+          fi
+          mkdir -p ~/.android
+          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+
+      - name: Compilar APK debug
+        run: buildozer -v android debug
+
+      - name: Subir APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NXDeck-debug-apk
+          path: bin/*.apk
+          if-no-files-found: error
+
+      - name: Publicar release
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" bin/*.apk --target "$GITHUB_SHA" --title "NXDeck $VERSION" --generate-notes --latest
