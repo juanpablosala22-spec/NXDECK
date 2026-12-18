@@ -10,7 +10,6 @@ import platform
 import webbrowser
 import math
 import shutil
-import sys
 import json
 import urllib.parse
 import urllib.request
@@ -61,17 +60,6 @@ IS_ANDROID = (
     or "ANDROID_STORAGE" in os.environ
 )
 IS_PC = (not IS_ANDROID) and platform.system() in ("Windows", "Darwin", "Linux")
-IS_LINUX = IS_PC and platform.system() == "Linux"
-
-lp = None
-if IS_LINUX:
-    try:
-        import linux_platform as lp
-    except Exception as _e:
-        print(f"No se pudo cargar linux_platform: {_e}")
-        IS_LINUX = False
-# En Android y Linux se mide el tiempo de juego
-HAS_PLAYTIME = (not IS_PC) or IS_LINUX
 
 if IS_PC:
     Window.fullscreen = "auto"
@@ -134,8 +122,6 @@ def play_sound(filename):
 
 def is_pc_mode():
     cfg = _get_app_config()
-    if IS_LINUX:
-        return True
     force = (cfg.get("force_mode") or "auto").lower()
     if force == "pc":
         return True
@@ -256,51 +242,8 @@ def _icon_texture(name):
     return None
 
 
-def _is_linux_pkg(pkg):
-    return IS_LINUX and str(pkg or "").startswith("lnx.")
-
-
-def has_native_art(pkg):
-    """True si la tarjeta tiene imagen propia (icono de Android, o icono/carátula en Linux)."""
-    return bool(pkg) and (_is_linux_pkg(pkg) or not is_pc_mode())
-
-
-_LINUX_TEX = {}
-
-
-def _linux_texture(pkg):
-    """Carátula (recortada a cuadrado) de una ROM, o icono de un programa."""
-    if pkg in _LINUX_TEX:
-        return _LINUX_TEX[pkg]
-    info = None
-    for g in _get_app_config().get("imported_apps") or []:
-        if g.get("pkg") == pkg:
-            info = g.get("linux")
-            break
-    if info is None:
-        return None   # todavía no importada: no se cachea
-    tex = None
-    try:
-        path = lp.find_cover(info) or info.get("icon")
-        if path and os.path.exists(path):
-            tex = CoreImage(path).texture
-            tw, th = tex.size
-            if tw != th:
-                m = min(tw, th)
-                tex = tex.get_region((tw - m) // 2, (th - m) // 2, m, m)
-    except Exception as e:
-        print(f"Error cargando imagen de {pkg}: {e}")
-        tex = None
-    _LINUX_TEX[pkg] = tex
-    return tex
-
-
 def _android_package_texture(pkg_name):
     if not pkg_name:
-        return None
-    if _is_linux_pkg(pkg_name):
-        return _linux_texture(pkg_name)
-    if IS_PC:
         return None
     base_pkg = pkg_name.split("/", 1)[0]
     if base_pkg in _ANDROID_PKG_TEX_CACHE:
@@ -339,8 +282,6 @@ def _android_package_texture(pkg_name):
 
 
 def get_battery_info():
-    if IS_LINUX:
-        return lp.get_battery() or (100, True)   # sin batería = equipo enchufado
     if IS_PC:
         return 85, True
     try:
@@ -611,7 +552,6 @@ def resume_overlay_if_pending():
 
 # ── Juego abierto desde el launcher (para el cartel "cerrar juego") ──────────
 RUNNING_FILE = "running_game.txt"
-_LINUX_RUNNING = {}   # {"key", "name", "proc"} del último juego abierto en Linux
 
 
 def _running_path():
@@ -633,11 +573,6 @@ def set_running_game(pkg, name):
 
 def get_running_game():
     """-> (paquete, nombre) o None."""
-    if IS_LINUX:
-        proc = _LINUX_RUNNING.get("proc")
-        if proc is not None and proc.poll() is None:
-            return _LINUX_RUNNING["key"], _LINUX_RUNNING["name"]
-        return None
     if IS_PC:
         return None
     try:
@@ -662,11 +597,6 @@ def close_running_game():
     info = get_running_game()
     if not info:
         return False, "No hay ningún juego abierto desde el launcher"
-    if IS_LINUX:
-        # se pasa la clave explícita: así se cierra exactamente ese proceso
-        ok = lp.stop_for_key(info[0])
-        _LINUX_RUNNING.clear()
-        return ok, "Juego cerrado" if ok else "No se pudo cerrar el juego"
     pkg = info[0].split("/", 1)[0]
     sent = False
     err = ""
@@ -824,26 +754,11 @@ def poll_controller():
         refresh_controller()
 
 
-# En Linux (SDL) los botones se numeran distinto que en Android; la cruceta llega como "hat"
-JOY_LINUX_RAW = {
-    "xbox": {0: "a", 1: "b", 2: "x", 3: "y", 4: "lb", 5: "rb", 6: "select", 7: "start", 9: "l3", 10: "r3"},
-    "playstation": {0: "a", 1: "b", 2: "y", 3: "x", 4: "lb", 5: "rb", 6: "lt", 7: "rt", 8: "select",
-                    9: "start", 11: "l3", 12: "r3"},
-}
-
-
-def _linux_default_map():
-    return JOY_LINUX_RAW.get(_JOY.get("type")) if IS_LINUX else None
-
-
 def joy_logical(raw):
     """Id crudo del mando -> nombre lógico ('a', 'start', ...) o None si no está asignado."""
     mp = _JOY.get("map")
     if mp is not None:
         return mp.get(str(raw))
-    linux = _linux_default_map()
-    if linux is not None:
-        return linux.get(raw)
     return JOY_DEFAULT_RAW.get(raw)
 
 
@@ -851,9 +766,6 @@ def joy_canon(raw):
     """Id crudo -> id que entienden las pantallas. Sin perfil no cambia nada; con perfil, lo no asignado se ignora."""
     mp = _JOY.get("map")
     if mp is None:
-        linux = _linux_default_map()
-        if linux is not None:
-            return JOY_CANON.get(linux.get(raw), -1)
         return raw
     lg = mp.get(str(raw))
     return JOY_CANON[lg] if lg else -1
@@ -1844,46 +1756,6 @@ def record_launch(data):
         print(f"Error registrando lanzamiento: {e}")
 
 
-def _track_linux_playtime(key, proc):
-    """Espera a que termine el proceso y suma el tiempo jugado."""
-    start = time.time()
-
-    def apply(ms):
-        app = App.get_running_app()
-        if not app:
-            return
-        old = dict(app.config_data.get("playtime_ms") or {})
-        new = dict(old)
-        new[key] = new.get(key, 0) + ms
-        app.config_data["playtime_ms"] = new
-        credit_profile_playtime(old, new)
-        app.save_config()
-        reload_home_screens(app.root)
-        refresh_profiles_screen()
-
-    def worker():
-        proc.wait()
-        ms = int((time.time() - start) * 1000)
-        Clock.schedule_once(lambda dt: apply(ms), 0)
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-def _launch_linux(data):
-    key = _stat_key(data)
-    running = get_running_game()
-    if running and running[0] == key:
-        return   # ya está abierto: no abrir dos veces
-    proc, err = lp.launch(dict(data["linux"], stat_key=key))
-    if proc is None:
-        print(f"No se pudo lanzar {data.get('name')}: {err}")
-        play_sound("Error.wav")
-        return
-    _LINUX_RUNNING.update(key=key, name=data.get("name") or key, proc=proc)
-    # los programas que delegan en otro proceso terminan enseguida y suman muy poco
-    _track_linux_playtime(key, proc)
-
-
 def launch(data):
     action = data.get("action")
     if action:
@@ -1896,10 +1768,6 @@ def launch(data):
             pass
 
     record_launch(data)
-
-    if IS_LINUX and data.get("linux"):
-        _launch_linux(data)
-        return
 
     if is_pc_mode():
         pc = data.get("pc")
@@ -1986,7 +1854,7 @@ def draw_icon_on(canvas, name, cx, cy, size, light=False, pkg=None):
     e = s * 0.11
     fg = get_color_from_hex("#2d2d2d") if light else WHITE
 
-    if has_native_art(pkg):
+    if pkg and not is_pc_mode():
         native_tex = _android_package_texture(pkg)
         if native_tex is not None:
             with canvas:
@@ -2154,10 +2022,6 @@ DOCK = [
 ]
 
 
-if IS_LINUX:
-    DOCK = [d for d in DOCK if d["action"] != "eshop"]   # el eShop son ports para Android
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # COMPONENTES UI PRINCIPALES (GameTile & DockIcon)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2222,7 +2086,7 @@ class GameTile(ButtonBehavior, Widget):
             Color(*self.data.get("color", [0.15, 0.35, 0.75, 1]))
             RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(5)])
 
-            icon_sz = min(self.width, self.height) * (0.72 if has_native_art(self.data.get("pkg")) else 0.48)
+            icon_sz = min(self.width, self.height) * (0.72 if self.data.get("pkg") and not is_pc_mode() else 0.48)
             draw_icon_on(
                 self.canvas.before,
                 self.data.get("icon", "android_app"),
@@ -2313,7 +2177,7 @@ class CloseGameDialogMixin:
 
     # ── Cartel: ¿cerrar el juego abierto? (boton Start) ──────────────────
     def _open_close_dialog(self):
-        if self._dlg is not None or (IS_PC and not IS_LINUX):
+        if self._dlg is not None or IS_PC:
             return
         info = get_running_game()
         if not info:
@@ -3007,7 +2871,7 @@ class HomeScreen(CloseGameDialogMixin, Screen):
             gdata = self._gtiles[self.game_sel].data
             ttxt = gdata.get("name", "")
             ms = (_get_app_config().get("playtime_ms") or {}).get(_stat_key(gdata), 0)
-            if HAS_PLAYTIME and ms >= 60000:
+            if not IS_PC and ms >= 60000:
                 ttxt += f"   -   {format_playtime(ms)} jugados"
             self._sel_title.text = ttxt
             self._sel_title.opacity = 1
@@ -3643,7 +3507,7 @@ class XmbItem(Widget):
         cx, cy = self.center_x, self.center_y
         g = self._grp
         native = None
-        if has_native_art(d.get("pkg")):
+        if d.get("pkg") and not is_pc_mode():
             native = _android_package_texture(d["pkg"])
         if native is not None or (not d.get("xmb_glyph") and (d.get("pkg") or d.get("icon"))):
             # icono real de la app (Android) o icono vectorial del proyecto
@@ -3890,12 +3754,6 @@ class XmbScreen(CloseGameDialogMixin, Screen):
                  "fn": lambda: launch({"action": "quit"})},
             ]},
         ]
-        if IS_LINUX:
-            for c in cats:
-                c["items"] = [i for i in c["items"] if i["name"] not in ("Menú flotante", "eShop")]
-                for i in c["items"]:
-                    if i["name"] == "Galería":
-                        i["sub"] = "Carpeta de imágenes"
         return cats
 
     def _game_items(self):
@@ -3925,7 +3783,7 @@ class XmbScreen(CloseGameDialogMixin, Screen):
         ptm = cfg.get("playtime_ms") or {}
         for g in combined:
             ms = ptm.get(_stat_key(g), 0)
-            g["sub"] = (f"{format_playtime(ms)} jugados" if (HAS_PLAYTIME and ms >= 60000) else "")
+            g["sub"] = (f"{format_playtime(ms)} jugados" if (not IS_PC and ms >= 60000) else "")
         combined.append({"name": "Importar apps", "sub": "Elegí qué apps aparecen aquí", "xmb_glyph": "import",
                          "fn": lambda: launch({"action": "import_apps"})})
         return combined
@@ -4096,9 +3954,6 @@ class XmbScreen(CloseGameDialogMixin, Screen):
             self.manager.current = name
 
     def _launch_pkg(self, pkg, name):
-        if IS_LINUX:
-            open_pictures_folder()
-            return
         if is_pc_mode():
             play_sound("Error.wav")
             return
@@ -4426,18 +4281,9 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         return apps
 
     def _media_items(self):
-        items = self._media_items_all()
-        if IS_LINUX:
-            items = [i for i in items if i["name"] != "eShop"]
-            for i in items:
-                if i["name"] == "Galería":
-                    i["sub"] = "Carpeta de imágenes"
-        return items
-
-    def _media_items_all(self):
         def pkg_item(name, sub, pkg):
             return {"name": name, "sub": sub, "pkg": pkg if not is_pc_mode() else None, "xmb_glyph": "photo",
-                    "fn": lambda: (open_pictures_folder() if IS_LINUX else play_sound("Error.wav") if is_pc_mode()
+                    "fn": lambda: (play_sound("Error.wav") if is_pc_mode()
                                    else launch({"name": name, "pkg": pkg, "icon": "android_app"}))}
         return [
             {"name": "Perfiles", "sub": "Tu perfil, foto y logros", "xmb_glyph": "profile",
@@ -4492,7 +4338,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         if not item:
             return None
         tex = None
-        if has_native_art(item.get("pkg")):
+        if item.get("pkg") and not is_pc_mode():
             tex = _android_package_texture(item["pkg"])
         return tex if tex is not None else _cover_gradient(item.get("name", ""))
 
@@ -4662,7 +4508,7 @@ class Ps5Screen(CloseGameDialogMixin, Screen):
         Color(1, 1, 1, alpha)
         RoundedRectangle(texture=_cover_gradient(item.get("name", "")), pos=(x, y), size=(sz, sz), radius=[r])
         cx, cy = x + sz / 2.0, y + sz / 2.0
-        native = _android_package_texture(item["pkg"]) if has_native_art(item.get("pkg")) else None
+        native = _android_package_texture(item["pkg"]) if (item.get("pkg") and not is_pc_mode()) else None
         if native is not None:
             Color(1, 1, 1, alpha)
             RoundedRectangle(texture=native, pos=(x + sz * 0.10, y + sz * 0.10), size=(sz * 0.80, sz * 0.80),
@@ -5122,25 +4968,6 @@ except Exception as _e:   # sin el catalogo la tienda queda vacia pero la app si
     _eshop_slug = lambda n: str(n).lower()
     _eshop_store = lambda u: "Web"
     _eshop_needs = lambda i: False
-
-
-def open_pictures_folder():
-    """Linux: abre la carpeta de imágenes del usuario."""
-    try:
-        subprocess.Popen(["xdg-open", _pictures_dir()])
-    except Exception:
-        play_sound("Error.wav")
-
-
-def _pictures_dir():
-    try:
-        out = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True, timeout=3)
-        p = out.stdout.strip()
-        if p and os.path.isdir(p):
-            return p
-    except Exception:
-        pass
-    return os.path.expanduser("~/Pictures")
 
 
 def open_url(url):
@@ -5634,7 +5461,7 @@ class DrawerCell(ButtonBehavior, Widget):
             RoundedRectangle(pos=(tx + dp(2), ty - dp(3)), size=(tile, tile), radius=[dp(6)])
             Color(*self.item.get("color", [0.15, 0.35, 0.75, 1]))
             RoundedRectangle(pos=(tx, ty), size=(tile, tile), radius=[dp(6)])
-            factor = 0.72 if has_native_art(self.item.get("pkg")) else 0.48
+            factor = 0.72 if self.item.get("pkg") and not is_pc_mode() else 0.48
             draw_icon_on(self.canvas.before, self.item.get("icon", "android_app"), tx + tile / 2.0,
                          ty + tile / 2.0, size=tile * factor, pkg=self.item.get("pkg"))
         self._lbl.color = TEXT_MAIN
@@ -5692,10 +5519,6 @@ def list_captures(limit=150):
         root = "/storage/emulated/0"
         dirs = [root + "/Pictures/NXDeck", root + "/Pictures/Screenshots",
                 root + "/DCIM/Screenshots", root + "/DCIM/Screenshot"]
-    if IS_LINUX:
-        pics = _pictures_dir()
-        dirs += [os.path.join(pics, n) for n in ("NXDeck", "Screenshots", "Capturas de pantalla")]
-        dirs = list(dict.fromkeys(dirs))
     out = []
     for d in dirs:
         try:
@@ -6223,7 +6046,7 @@ class AppDrawerScreen(_GridScreen):
     def on_select(self, item):
         self._info1.text = item.get("name", "")
         ms = (_get_app_config().get("playtime_ms") or {}).get(_stat_key(item), 0)
-        self._info2.text = (f"{format_playtime(ms)} jugados" if (HAS_PLAYTIME and ms >= 60000) else "")
+        self._info2.text = (f"{format_playtime(ms)} jugados" if (not IS_PC and ms >= 60000) else "")
 
     def activate(self, item):
         play_sound("Run Title.wav")
@@ -6239,8 +6062,7 @@ class CapturesScreen(_GridScreen):
     TITLE = "Capturas"
     CELL_DP = 170
     CELL_ASPECT = 0.62
-    EMPTY_TEXT = ("Todavía no hay capturas. Las capturas de pantalla aparecen acá." if IS_LINUX else
-                  "Todavía no hay capturas. Las capturas de pantalla del teléfono aparecen acá.")
+    EMPTY_TEXT = "Todavía no hay capturas. Las capturas de pantalla del teléfono aparecen acá."
     HINT = "(A) Ver    (Y) Abrir Galería    (B) Volver"
 
     def __init__(self, **kwargs):
@@ -6279,9 +6101,6 @@ class CapturesScreen(_GridScreen):
         self._open_viewer(self._sel)
 
     def _open_gallery(self):
-        if IS_LINUX:
-            open_pictures_folder()
-            return
         launch({"name": "Fotos", "pkg": "com.google.android.apps.photos", "pc": "explorer"})
 
     def on_extra(self, kind):
@@ -6432,12 +6251,6 @@ class ImportAppsScreen(Screen):
                             background_normal="", background_color=SEL_CYAN, color=WHITE, bold=True)
         btn_rescan.bind(on_release=lambda *a: self._scan_apps())
         bottom.add_widget(btn_rescan)
-
-        if IS_LINUX:
-            btn_roms = Button(text="+ ROMs", size_hint=(None, 1), width=dp(100),
-                              background_normal="", background_color=NORG, color=WHITE, bold=True)
-            btn_roms.bind(on_release=lambda *a: self._pick_rom_dir())
-            bottom.add_widget(btn_roms)
         root.add_widget(bottom)
 
         self.add_widget(root)
@@ -6459,13 +6272,9 @@ class ImportAppsScreen(Screen):
         pc = is_pc_mode()
         self._info.text = "Escaneando aplicaciones..."
 
-        rom_dirs = list(_get_app_config().get("rom_dirs") or [])
-
         def worker():
             try:
-                if IS_LINUX:
-                    apps, diag = lp.scan_library(rom_dirs)
-                elif pc:
+                if pc:
                     apps = [
                         _make_app_entry("com.android.chrome", "Google Chrome"),
                         _make_app_entry("com.google.android.youtube", "YouTube"),
@@ -6493,82 +6302,11 @@ class ImportAppsScreen(Screen):
         extras = [x for x in (cfg.get("imported_apps") or []) if _pkg_base(x.get("pkg")) not in scanned]
         self._installed = list(apps) + extras
         self._selected_idx = 0
-        if IS_LINUX:
-            self._refresh_linux_entries(apps)
         if apps:
             self._info.text = f"{len(apps)} aplicaciones encontradas. Buscá por nombre abajo o elegí las que querés ver en el menú."
         else:
             self._info.text = ("No se encontraron aplicaciones.  " + " | ".join(diag))[:260]
         self._populate()
-
-    # ── Linux: datos al día, carátulas y carpeta de ROMs ──────────────────
-    def _refresh_linux_entries(self, apps):
-        """Actualiza las ya importadas (comando, icono, emulador) con lo recién detectado."""
-        app = App.get_running_app()
-        if not app:
-            return
-        fresh = {a["pkg"]: a for a in apps}
-        old = app.config_data.get("imported_apps") or []
-        new = [dict(fresh.get(x.get("pkg"), x)) for x in old]
-        if new != old:
-            app.config_data["imported_apps"] = new
-            app.save_config()
-        _LINUX_TEX.clear()
-        reload_home_screens(self.manager)
-        self._fetch_linux_covers(new)
-
-    def _fetch_linux_covers(self, entries):
-        infos = [e["linux"] for e in entries if (e.get("linux") or {}).get("kind") == "rom"]
-        if not infos:
-            return
-
-        def done(dt):
-            _LINUX_TEX.clear()
-            reload_home_screens(self.manager)
-
-        def worker():
-            try:
-                if lp.fetch_covers_bulk(infos):
-                    Clock.schedule_once(done, 0)
-            except Exception as e:
-                print(f"Error bajando carátulas: {e}")
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _pick_rom_dir(self):
-        def worker():
-            code = ("import tkinter as tk\nfrom tkinter import filedialog\n"
-                    "r=tk.Tk();r.withdraw()\nprint(filedialog.askdirectory() or '')")
-            path, err = "", ""
-            try:
-                if shutil.which("zenity"):
-                    cmd = ["zenity", "--file-selection", "--directory"]
-                elif shutil.which("kdialog"):
-                    cmd = ["kdialog", "--getexistingdirectory", os.path.expanduser("~")]
-                else:
-                    cmd = [sys.executable, "-c", code]
-                out = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-                path = (out.stdout or "").strip()
-                if not path and "Error" in (out.stderr or ""):
-                    err = "No se pudo abrir el selector (instalá zenity o python3-tk)"
-            except Exception as e:
-                err = f"No se pudo abrir el selector: {e}"
-            Clock.schedule_once(lambda dt: apply(path, err), 0)
-
-        def apply(path, err):
-            app = App.get_running_app()
-            if err:
-                self._info.text = err
-            if not app or not path or not os.path.isdir(path):
-                return
-            dirs = list(app.config_data.get("rom_dirs") or [])
-            if path not in dirs:
-                dirs.append(path)
-                app.config_data["rom_dirs"] = dirs
-                app.save_config()
-            self._scan_apps()
-
-        threading.Thread(target=worker, daemon=True).start()
 
     # ── lista ─────────────────────────────────────────────────────────────
     def _imported_bases(self):
@@ -6678,8 +6416,6 @@ class ImportAppsScreen(Screen):
         app.config_data["imported_apps"] = imported
         app.save_config()
         reload_home_screens(self.manager)
-        if IS_LINUX:
-            self._fetch_linux_covers([entry])
         return True
 
     def _toggle_app(self, idx):
@@ -6703,8 +6439,6 @@ class ImportAppsScreen(Screen):
         self._style_btn(idx, added)
         self._info.text = f"{item['name']}: {'añadida al menú' if added else 'quitada del menú'}"
         reload_home_screens(self.manager)
-        if IS_LINUX and added:
-            self._fetch_linux_covers([item])
 
     def _add_manual(self):
         """Enter / + Añadir: suma la primera coincidencia por nombre o paquete.
@@ -6724,7 +6458,7 @@ class ImportAppsScreen(Screen):
                     break
             if entry is None:
                 entry = self._view[0]
-        elif "." in text and " " not in text and not IS_LINUX:
+        elif "." in text and " " not in text:
             entry, err = resolve_package_entry(text)
             if err:
                 play_sound("Error.wav")
@@ -6812,8 +6546,6 @@ class SettingsScreen(Screen):
         ("sistema",    "Sistema y Rendimiento"),
         ("acerca",     "Acerca de NXDeck"),
     ]
-    if IS_LINUX:
-        CATEGORIES = [c for c in CATEGORIES if c[0] != "overlay"]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -7078,28 +6810,27 @@ class SettingsScreen(Screen):
 
         elif cat == "sistema":
             header("Sistema y Plataforma")
-            row_button("Escanear programas y ROMs" if IS_LINUX else "Escanear e importar apps instaladas", lambda: launch({"action": "import_apps"}), accent=True)
+            row_button("Escanear e importar apps instaladas", lambda: launch({"action": "import_apps"}), accent=True)
 
-            if not IS_LINUX:
-                lbl = Label(text="Modo de ejecución del Launcher:", font_size=dp(14), color=TEXT_SUB,
-                            size_hint=(1, None), height=dp(24), halign="left")
-                lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-                self._right.add_widget(lbl)
+            lbl = Label(text="Modo de ejecución del Launcher:", font_size=dp(14), color=TEXT_SUB,
+                        size_hint=(1, None), height=dp(24), halign="left")
+            lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            self._right.add_widget(lbl)
 
-                row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(44), spacing=dp(10))
-                for m_key, m_lbl in [("auto", "Auto"), ("pc", "PC"), ("android", "Android")]:
-                    active = (cfg.get("force_mode") or "auto").lower() == m_key
-                    btn = Button(
-                        text=m_lbl,
-                        background_normal="",
-                        background_color=SEL_CYAN if active else (0.26, 0.28, 0.34, 1),
-                        color=WHITE,
-                        bold=True,
-                    )
-                    btn.bind(on_release=lambda *a, mk=m_key: self._set_mode(mk))
-                    row.add_widget(btn)
-                self._right.add_widget(row)
-                row_button("Activar tiempo de juego (permiso de uso)", lambda: request_usage_access(), accent=True)
+            row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(44), spacing=dp(10))
+            for m_key, m_lbl in [("auto", "Auto"), ("pc", "PC"), ("android", "Android")]:
+                active = (cfg.get("force_mode") or "auto").lower() == m_key
+                btn = Button(
+                    text=m_lbl,
+                    background_normal="",
+                    background_color=SEL_CYAN if active else (0.26, 0.28, 0.34, 1),
+                    color=WHITE,
+                    bold=True,
+                )
+                btn.bind(on_release=lambda *a, mk=m_key: self._set_mode(mk))
+                row.add_widget(btn)
+            self._right.add_widget(row)
+            row_button("Activar tiempo de juego (permiso de uso)", lambda: request_usage_access(), accent=True)
             row_button("Reiniciar tiempo de juego", lambda: self._reset_playtime())
             row_button("Guardar configuración actual", lambda: self._save())
 
@@ -7119,9 +6850,7 @@ class SettingsScreen(Screen):
                         self._toast_msg(f"No se pudo comprobar: {new_version}")
                     elif has_update:
                         self._toast_msg(f"¡Nueva versión v{new_version} disponible! Descargando...")
-                        if IS_LINUX:
-                            open_url(f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest")
-                        elif apk_url:
+                        if apk_url:
                             download_and_install_update(apk_url, lambda msg: self._toast_msg(msg))
                         else:
                             self._toast_msg("No se encontró el archivo APK en la release.")
@@ -7726,13 +7455,13 @@ class ProfilesScreen(Screen):
 
     def _fill_badges(self, badges):
         self._list.clear_widgets()
-        perm_missing = (not IS_PC) and (not usage_access_granted())  # en Linux no hace falta
+        perm_missing = (not IS_PC) and (not usage_access_granted())
         self._set_perm_visible(perm_missing)
         if badges:
             for b in badges:
                 self._list.add_widget(BadgeRow(b))
         else:
-            if not HAS_PLAYTIME:
+            if IS_PC:
                 msg = "El tiempo de juego solo se mide en Android, por eso en PC no hay logros por horas."
             elif perm_missing:
                 msg = "Activá el permiso de uso para que NXDeck cuente tus horas y puedas ganar logros."
@@ -8550,7 +8279,6 @@ class SwitchLauncherApp(App):
             "custom_names": {},
             "profiles": [],
             "active_profile": "",
-            "rom_dirs": [],
         }
         try:
             with open(self._config_path(), "r", encoding="utf-8") as f:
@@ -8628,31 +8356,6 @@ class SwitchLauncherApp(App):
                 except Exception:
                     return False
 
-        if IS_LINUX:
-            gnome = {"wifi": "wifi", "network": "network", "bluetooth": "bluetooth", "display": "display", "sound": "sound"}
-            kde = {"wifi": "kcm_networkmanagement", "network": "kcm_networkmanagement",
-                   "bluetooth": "kcm_bluetooth", "display": "kcm_kscreen", "sound": "kcm_pulseaudio"}
-            cmds = []
-            if kind in gnome:
-                kde_first = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
-                g = ["gnome-control-center", gnome[kind]]
-                k = [["systemsettings", kde[kind]], ["kcmshell6", kde[kind]], ["kcmshell5", kde[kind]]]
-                cmds = k + [g] if kde_first else [g] + k
-            if kind in ("wifi", "network"):
-                cmds.append(["nm-connection-editor"])
-            elif kind == "sound":
-                cmds.append(["pavucontrol"])
-            elif kind == "bluetooth":
-                cmds.append(["blueman-manager"])
-            for cmd in cmds:
-                if shutil.which(cmd[0]):
-                    try:
-                        subprocess.Popen(cmd)
-                        return True
-                    except Exception:
-                        pass
-            return False
-
         if not IS_PC:
             action_map = {
                 "wifi": "android.settings.WIFI_SETTINGS",
@@ -8684,15 +8387,6 @@ class SwitchLauncherApp(App):
             v = max(0.0, min(1.0, float(value_0_1)))
         except Exception:
             return False
-
-        if IS_LINUX:
-            if not shutil.which("brightnessctl"):
-                return False
-            try:
-                subprocess.Popen(["brightnessctl", "-q", "set", f"{max(5, int(v * 100))}%"])
-                return True
-            except Exception:
-                return False
 
         if not IS_PC:
             level = int(round(255 * v))
