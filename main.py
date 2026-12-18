@@ -247,6 +247,9 @@ def _android_package_texture(pkg_name):
     if not pkg_name:
         return None
     if str(pkg_name).startswith("psp."):
+        cover = _psp_cover_texture(pkg_name)
+        if cover is not None:
+            return cover
         pkg_name = _ppsspp_package() or pkg_name
     base_pkg = pkg_name.split("/", 1)[0]
     if base_pkg in _ANDROID_PKG_TEX_CACHE:
@@ -692,6 +695,191 @@ def launch_psp(data):
         except Exception as e:
             print(f"PSP plan B fallo: {e}")
     return False
+
+
+# ── Carátulas de PSP (ICON0.PNG que viene dentro del ISO / PBP) ──────────────
+_PSP_COVER_TEX = {}
+_PSP_COVER_NONE = set()
+_PSP_COVER_BUSY = {"v": False}
+
+
+def _psp_cover_dir():
+    app = App.get_running_app()
+    d = os.path.join(app.user_data_dir if app else ".", "psp_covers")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _psp_cover_texture(pkg_name):
+    key = str(pkg_name).split("/", 1)[0]
+    if key in _PSP_COVER_TEX:
+        return _PSP_COVER_TEX[key]
+    if key in _PSP_COVER_NONE:
+        return None
+    try:
+        path = os.path.join(_psp_cover_dir(), key + ".png")
+        if os.path.exists(path):
+            tex = CoreImage(path).texture
+            _PSP_COVER_TEX[key] = tex
+            return tex
+    except Exception:
+        pass
+    _PSP_COVER_NONE.add(key)
+    return None
+
+
+def _iso_read_icon(f):
+    """ICON0.PNG de un ISO9660 de PSP (PSP_GAME/ICON0.PNG) o None."""
+    f.seek(0x8000)
+    pvd = f.read(2048)
+    if len(pvd) < 190 or pvd[1:6] != b"CD001":
+        return None
+    root = pvd[156:190]
+    lba = int.from_bytes(root[2:6], "little")
+    size = int.from_bytes(root[10:14], "little")
+
+    def find(lba, size, name):
+        f.seek(lba * 2048)
+        data = f.read(min(size, 1 << 20))
+        pos = 0
+        while pos + 34 < len(data):
+            ln = data[pos]
+            if ln == 0:
+                pos = (pos // 2048 + 1) * 2048
+                continue
+            nl = data[pos + 32]
+            nm = data[pos + 33:pos + 33 + nl].split(b";")[0].decode("ascii", "ignore").upper()
+            if nm == name:
+                return (int.from_bytes(data[pos + 2:pos + 6], "little"),
+                        int.from_bytes(data[pos + 10:pos + 14], "little"))
+            pos += ln
+        return None
+
+    d = find(lba, size, "PSP_GAME")
+    if not d:
+        return None
+    i = find(d[0], d[1], "ICON0.PNG")
+    if not i or i[1] <= 0 or i[1] > 2000000:
+        return None
+    f.seek(i[0] * 2048)
+    return f.read(i[1])
+
+
+def _pbp_read_icon(f):
+    f.seek(0)
+    h = f.read(40)
+    if len(h) < 20 or h[:4] != b"\x00PBP":
+        return None
+    a = int.from_bytes(h[12:16], "little")
+    b = int.from_bytes(h[16:20], "little")
+    if not (0 < b - a < 2000000):
+        return None
+    f.seek(a)
+    return f.read(b - a)
+
+
+def _psp_save_cover(png_bytes, dest):
+    """Mete el ICON0 (144x80) en un cuadrado 192x192 con fondo oscuro y lo guarda como PNG."""
+    from jnius import autoclass
+    Bitmap = autoclass("android.graphics.Bitmap")
+    BitmapConfig = autoclass("android.graphics.Bitmap$Config")
+    BitmapFactory = autoclass("android.graphics.BitmapFactory")
+    Canvas = autoclass("android.graphics.Canvas")
+    Rect = autoclass("android.graphics.Rect")
+    Paint = autoclass("android.graphics.Paint")
+    GColor = autoclass("android.graphics.Color")
+    CompressFormat = autoclass("android.graphics.Bitmap$CompressFormat")
+    FileOutputStream = autoclass("java.io.FileOutputStream")
+    bmp = BitmapFactory.decodeByteArray(png_bytes, 0, len(png_bytes))
+    if bmp is None:
+        return False
+    size = 192
+    out = Bitmap.createBitmap(size, size, BitmapConfig.ARGB_8888)
+    canvas = Canvas(out)
+    canvas.drawColor(GColor.rgb(16, 20, 32))
+    w, h = int(bmp.getWidth()), int(bmp.getHeight())
+    dh = max(1, int(h * size / float(w)))
+    top = (size - dh) // 2
+    canvas.drawBitmap(bmp, None, Rect(0, top, size, top + dh), Paint(2))
+    fos = FileOutputStream(dest)
+    out.compress(CompressFormat.PNG, 100, fos)
+    fos.close()
+    return True
+
+
+def fetch_psp_covers_async(entries=None, on_done=None):
+    """Saca las carátulas en segundo plano. entries=None -> los juegos PSP ya importados.
+    on_done(cantidad_nueva) se llama en el hilo de Kivy."""
+    if IS_PC or _PSP_COVER_BUSY["v"]:
+        return
+    if entries is None:
+        entries = [x for x in (_get_app_config().get("imported_apps") or []) if x.get("psp_doc")]
+    entries = [e for e in entries if e.get("psp_doc")]
+    if not entries:
+        return
+    cdir = _psp_cover_dir()
+    todo = []
+    for e in entries:
+        base = os.path.join(cdir, e["pkg"])
+        if os.path.exists(base + ".png") or os.path.exists(base + ".none"):
+            continue
+        if str(e.get("psp_file", "")).lower().endswith((".iso", ".pbp")):
+            todo.append(e)
+    if not todo:
+        return
+    _PSP_COVER_BUSY["v"] = True
+
+    def worker():
+        made = 0
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Uri = autoclass("android.net.Uri")
+            DC = autoclass("android.provider.DocumentsContract")
+            cr = PythonActivity.mActivity.getContentResolver()
+            for e in todo:
+                base = os.path.join(cdir, e["pkg"])
+                ok = False
+                try:
+                    uri = DC.buildDocumentUriUsingTree(Uri.parse(e["psp_tree"]), e["psp_doc"])
+                    pfd = cr.openFileDescriptor(uri, "r")
+                    f = os.fdopen(pfd.detachFd(), "rb")
+                    try:
+                        if str(e["psp_file"]).lower().endswith(".pbp"):
+                            data = _pbp_read_icon(f)
+                        else:
+                            data = _iso_read_icon(f)
+                    finally:
+                        f.close()
+                    if data and data[:4] == b"\x89PNG":
+                        ok = _psp_save_cover(data, base + ".png")
+                except Exception as ex:
+                    print(f"cover {e.get('name')}: {ex}")
+                if ok:
+                    made += 1
+                else:
+                    try:
+                        open(base + ".none", "w").close()
+                    except Exception:
+                        pass
+        finally:
+            _PSP_COVER_BUSY["v"] = False
+            if made:
+                _PSP_COVER_NONE.clear()
+                _PSP_COVER_TEX.clear()
+
+                def done(dt):
+                    try:
+                        app = App.get_running_app()
+                        if app and app.root:
+                            reload_home_screens(app.root)
+                    except Exception:
+                        pass
+                    if on_done:
+                        on_done(made)
+                Clock.schedule_once(done, 0)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 _OVERLAY_PENDING = {"v": False}
@@ -6523,6 +6711,10 @@ class ImportAppsScreen(Screen):
             except Exception as e:
                 apps, diag = [], [f"scan: {e}"]
             Clock.schedule_once(lambda dt: self._apply_scan(sid, apps, diag), 0)
+            try:
+                fetch_psp_covers_async([a for a in apps if a.get("psp_doc")])
+            except Exception as e:
+                print(f"covers: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -8726,6 +8918,10 @@ class SwitchLauncherApp(App):
         return True
 
     def on_start(self):
+        try:
+            fetch_psp_covers_async()
+        except Exception:
+            pass
         try:
             from android.runnable import run_on_ui_thread
             from jnius import autoclass
