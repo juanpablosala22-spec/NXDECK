@@ -73,7 +73,7 @@ _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
 # Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
-WHATS_NEW = "Novedades: juegos de PSP (elegís una carpeta y se lanzan directo en PPSSPP), tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
+WHATS_NEW = "Novedades: juegos de PSP (PPSSPP) y de Switch (Eden) por carpeta con carátulas, aviso de actualización al abrir la app, tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -246,11 +246,11 @@ def _icon_texture(name):
 def _android_package_texture(pkg_name):
     if not pkg_name:
         return None
-    if str(pkg_name).startswith("psp."):
+    if str(pkg_name).startswith(("psp.", "nsw.")):
         cover = _psp_cover_texture(pkg_name)
         if cover is not None:
             return cover
-        pkg_name = _ppsspp_package() or pkg_name
+        pkg_name = _emu_package_for_key(pkg_name) or pkg_name
     base_pkg = pkg_name.split("/", 1)[0]
     if base_pkg in _ANDROID_PKG_TEX_CACHE:
         return _ANDROID_PKG_TEX_CACHE[base_pkg]
@@ -498,64 +498,132 @@ def resolve_package_entry(pkg):
         return None, f"Error: {e}"
 
 
-# ── Juegos de PSP (se lanzan directo en PPSSPP) ──────────────────────────────
-PPSSPP_PACKAGES = ("org.ppsspp.ppsspp", "org.ppsspp.ppssppgold")
-PPSSPP_ACTIVITY = "org.ppsspp.ppsspp.PpssppActivity"
-PSP_EXTS = (".iso", ".cso", ".zso", ".pbp", ".chd")
-PSP_SKIP_DIRS = {"savedata", "ppsspp_state", "system", "textures", "cheats", "plugins", "cache", "dump", "shaders"}
-_PPSSPP_PKG = {"v": None}
+# ── Juegos de PSP (PPSSPP) y de Switch (Eden): se eligen por carpeta y se lanzan directo ──
+ROM_SYSTEMS = {
+    "psp": {
+        "label": "PSP", "prefix": "psp.",
+        "exts": (".iso", ".cso", ".zso", ".pbp", ".chd"),
+        "skip": {"savedata", "ppsspp_state", "system", "textures", "cheats", "plugins", "cache", "dump", "shaders"},
+        "emus": ("org.ppsspp.ppsspp", "org.ppsspp.ppssppgold"),
+        "activity": "org.ppsspp.ppsspp.PpssppActivity",
+        "libretro": "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/",
+    },
+    "nsw": {
+        "label": "Switch", "prefix": "nsw.",
+        "exts": (".nsp", ".xci"),
+        "skip": {"cache", "shader", "shaders", "keys", "nand", "dlc", "update", "updates", "mods", "load", "saves"},
+        "emus": ("dev.eden.eden_emulator", "dev.eden.eden_emulator.redfox", "dev.legacy.eden_emulator",
+                 "com.miHoYo.Yuanshen"),
+        "activity": "",   # se busca sola: *.activities.EmulationActivity
+        "libretro": "https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%20Switch/Named_Boxarts/",
+    },
+}
+PPSSPP_PACKAGES = ROM_SYSTEMS["psp"]["emus"]
+PPSSPP_ACTIVITY = ROM_SYSTEMS["psp"]["activity"]
+_EMU_CACHE = {}
 
 
-def _ppsspp_package():
-    """Paquete de PPSSPP instalado (gratis o Gold) o None."""
-    if _PPSSPP_PKG["v"]:
-        return _PPSSPP_PKG["v"]
-    if IS_PC:
-        return None
+def _find_emulation_activity(pkg):
+    """Clase 'EmulationActivity' de Eden (y sus forks) dentro del paquete, o ''."""
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         pm = PythonActivity.mActivity.getPackageManager()
-        for p in PPSSPP_PACKAGES:
-            if pm.getLaunchIntentForPackage(p) is not None:
-                _PPSSPP_PKG["v"] = p
-                return p
+        info = pm.getPackageInfo(pkg, 1)   # GET_ACTIVITIES
+        for a in (info.activities or []):
+            nm = str(a.name)
+            if nm.endswith(".activities.EmulationActivity"):
+                return nm
+    except Exception:
+        pass
+    return ""
+
+
+def _emu_target(sysname):
+    """(paquete, actividad) del emulador instalado para ese sistema, o (None, None)."""
+    if sysname in _EMU_CACHE:
+        return _EMU_CACHE[sysname]
+    if IS_PC:
+        return None, None
+    cfg = ROM_SYSTEMS[sysname]
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        pm = PythonActivity.mActivity.getPackageManager()
+        for pkg in cfg["emus"]:
+            try:
+                if pm.getLaunchIntentForPackage(pkg) is None:
+                    continue
+            except Exception:
+                continue
+            act = cfg["activity"] or _find_emulation_activity(pkg)
+            if act:
+                _EMU_CACHE[sysname] = (pkg, act)
+                return pkg, act
     except Exception as e:
-        print(f"PPSSPP: {e}")
+        print(f"emulador {sysname}: {e}")
+    return None, None
+
+
+def _ppsspp_package():
+    return _emu_target("psp")[0]
+
+
+def _emu_package_for_key(pkg_key):
+    """'psp.xxxx' / 'nsw.xxxx' -> paquete del emulador (para mostrar su ícono)."""
+    for name, cfg in ROM_SYSTEMS.items():
+        if str(pkg_key).startswith(cfg["prefix"]):
+            return _emu_target(name)[0]
     return None
 
 
-def _psp_title(fname, parent=""):
+def _rom_info(data):
+    """(sistema, carpeta, documento, archivo) si es un juego de PSP/Switch; si no, None."""
+    if not data:
+        return None
+    for name in ROM_SYSTEMS:
+        if data.get(name + "_doc"):
+            return name, data.get(name + "_tree"), data[name + "_doc"], data.get(name + "_file", "")
+    return None
+
+
+def _rom_label(data):
+    info = _rom_info(data)
+    return ROM_SYSTEMS[info[0]]["label"] if info else ""
+
+
+def _rom_title(fname, parent=""):
     base = os.path.splitext(fname)[0]
     if base.lower() == "eboot" and parent:
         base = parent
+    base = re.sub(r"\[[^\]]*\]", " ", base)   # [0100ABC...][v0] de los .nsp
     base = re.sub(r"_+", " ", base)
     return re.sub(r"\s+", " ", base).strip() or fname
 
 
-def _make_psp_entry(tree_uri, doc_id, fname, parent=""):
+def _make_rom_entry(sysname, tree_uri, doc_id, fname, parent=""):
     return {
-        "name": _psp_title(fname, parent),
+        "name": _rom_title(fname, parent),
         "icon": "android_app",
         "color": [0.10, 0.12, 0.20, 1],
         # clave unica sin "/" (se usa para horas, favoritos, nombres, orden...)
-        "pkg": "psp." + hashlib.md5(str(doc_id).encode("utf-8")).hexdigest()[:12],
+        "pkg": ROM_SYSTEMS[sysname]["prefix"] + hashlib.md5(str(doc_id).encode("utf-8")).hexdigest()[:12],
         "pc": None,
         "imported": True,
-        "psp_tree": tree_uri,
-        "psp_doc": doc_id,
-        "psp_file": fname,
+        sysname + "_tree": tree_uri,
+        sysname + "_doc": doc_id,
+        sysname + "_file": fname,
     }
 
 
-def pick_psp_folder(on_done):
+def pick_rom_folder(on_done):
     """Abre el selector de carpetas de Android. on_done(uri_o_None, error_o_None) en el hilo de Kivy.
     El permiso queda guardado, asi que la carpeta se puede reescanear despues sin volver a elegirla."""
     def finish(uri, err=None):
         Clock.schedule_once(lambda dt: on_done(uri, err), 0)
 
     if IS_PC:
-        finish(None, "Los juegos de PSP solo se importan en Android")
+        finish(None, "Los juegos de PSP y Switch solo se importan en Android")
         return
     try:
         from android import activity
@@ -590,11 +658,21 @@ def pick_psp_folder(on_done):
         finish(None, f"No se pudo abrir el selector de carpetas: {e}")
 
 
-def scan_psp_folder(tree_uri, max_depth=5, limit=3000):
-    """Busca ROMs de PSP dentro de la carpeta elegida (y sus subcarpetas). -> (entradas, error)."""
+pick_psp_folder = pick_rom_folder
+
+
+def _nsw_is_base_game(fname):
+    """Los .nsp de updates y DLC llevan su Title ID terminado distinto de 000: no son juegos."""
+    m = re.search(r"\[([0-9A-Fa-f]{16})\]", fname)
+    return (not m) or m.group(1).upper().endswith("000")
+
+
+def scan_rom_folder(sysname, tree_uri, max_depth=5, limit=3000):
+    """Busca juegos del sistema dentro de la carpeta elegida (y sus subcarpetas). -> (entradas, error)."""
     entries = []
     if IS_PC:
         return entries, "modo PC"
+    cfg = ROM_SYSTEMS[sysname]
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -626,11 +704,13 @@ def scan_psp_folder(tree_uri, max_depth=5, limit=3000):
                 if not cid or not nm:
                     continue
                 if mt == DIR:
-                    if depth < max_depth and not nm.startswith(".") and nm.lower() not in PSP_SKIP_DIRS:
+                    if depth < max_depth and not nm.startswith(".") and nm.lower() not in cfg["skip"]:
                         stack.append((cid, nm, depth + 1))
-                elif nm.lower().endswith(PSP_EXTS) and cid not in seen:
+                elif nm.lower().endswith(cfg["exts"]) and cid not in seen:
+                    if sysname == "nsw" and not _nsw_is_base_game(nm):
+                        continue
                     seen.add(cid)
-                    entries.append(_make_psp_entry(tree_uri, cid, nm, dname))
+                    entries.append(_make_rom_entry(sysname, tree_uri, cid, nm, dname))
         except Exception as e:
             err = str(e)
         finally:
@@ -644,7 +724,7 @@ def scan_psp_folder(tree_uri, max_depth=5, limit=3000):
 
 
 def _psp_real_path(tree_uri, doc_id):
-    """Ruta real del archivo (solo almacenamiento interno / SD). Se usa como plan B."""
+    """Ruta real del archivo (solo almacenamiento interno / SD). Se usa como plan B en PSP."""
     try:
         if not str(tree_uri).startswith("content://com.android.externalstorage.documents/"):
             return ""
@@ -656,14 +736,21 @@ def _psp_real_path(tree_uri, doc_id):
         return ""
 
 
-def launch_psp(data):
-    """Abre el juego directo en PPSSPP. Devuelve True si se mando el pedido."""
-    pkg = _ppsspp_package()
+def launch_rom(data):
+    """Abre el juego directo en su emulador (PPSSPP o Eden). Devuelve True si se mando el pedido."""
+    info = _rom_info(data)
+    if not info:
+        return False
+    sysname, tree, doc, _f = info
+    pkg, act = _emu_target(sysname)
     if not pkg:
-        print("PPSSPP no esta instalado")
+        print(f"No hay emulador instalado para {sysname}")
         return False
     name = data.get("name", "")
-    # Plan A: URI del documento con permiso de lectura temporal para PPSSPP
+    # Plan A: URI del documento con permiso de lectura temporal para el emulador
+    actions = ["android.intent.action.VIEW"]
+    if sysname == "nsw":
+        actions = ["android.nfc.action.TECH_DISCOVERED", "android.intent.action.VIEW"]   # igual que ES-DE
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -671,34 +758,38 @@ def launch_psp(data):
         Uri = autoclass("android.net.Uri")
         DC = autoclass("android.provider.DocumentsContract")
         ComponentName = autoclass("android.content.ComponentName")
-        doc_uri = DC.buildDocumentUriUsingTree(Uri.parse(data["psp_tree"]), data["psp_doc"])
-        intent = Intent(Intent.ACTION_VIEW)
-        intent.setComponent(ComponentName(pkg, PPSSPP_ACTIVITY))
-        intent.setData(doc_uri)
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        PythonActivity.mActivity.startActivity(intent)
-        set_running_game(pkg, name)
-        return True
+        doc_uri = DC.buildDocumentUriUsingTree(Uri.parse(tree), doc)
+        for action in actions:
+            try:
+                intent = Intent(action)
+                intent.setComponent(ComponentName(pkg, act))
+                intent.setData(doc_uri)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                PythonActivity.mActivity.startActivity(intent)
+                set_running_game(pkg, name)
+                return True
+            except Exception as e:
+                print(f"{sysname} accion {action} fallo: {e}")
     except Exception as e:
-        print(f"PSP plan A fallo: {e}")
-    # Plan B: ruta real del archivo con 'am start'
-    path = _psp_real_path(data.get("psp_tree"), data.get("psp_doc"))
-    if path:
-        try:
-            subprocess.Popen(
-                ["am", "start", "-a", "android.intent.action.VIEW", "-n", f"{pkg}/{PPSSPP_ACTIVITY}",
-                 "-d", "file://" + urllib.parse.quote(path, safe="/")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            set_running_game(pkg, name)
-            return True
-        except Exception as e:
-            print(f"PSP plan B fallo: {e}")
+        print(f"{sysname} plan A fallo: {e}")
+    # Plan B (solo PSP): ruta real del archivo con 'am start'
+    if sysname == "psp":
+        path = _psp_real_path(tree, doc)
+        if path:
+            try:
+                subprocess.Popen(
+                    ["am", "start", "-a", "android.intent.action.VIEW", "-n", f"{pkg}/{act}",
+                     "-d", "file://" + urllib.parse.quote(path, safe="/")],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                set_running_game(pkg, name)
+                return True
+            except Exception as e:
+                print(f"PSP plan B fallo: {e}")
     return False
 
 
 # ── Carátulas de PSP: 1) ICON0.PNG del ISO/PBP, 2) si no hay, se bajan de internet ──
-LIBRETRO_PSP_URL = "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/"
 _PSP_COVER_TEX = {}
 _PSP_COVER_NONE = set()
 _PSP_COVER_BUSY = {"v": False}
@@ -861,9 +952,9 @@ def _region_rank(fname):
     return 9
 
 
-def _libretro_names(cdir):
-    """Lista de archivos de caratulas de PSP en libretro (se guarda 7 dias)."""
-    cache = os.path.join(cdir, "libretro_index.json")
+def _libretro_names(cdir, url, tag):
+    """Lista de archivos de caratulas en libretro para ese sistema (se guarda 7 dias)."""
+    cache = os.path.join(cdir, f"libretro_index_{tag}.json")
     try:
         if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 7 * 86400:
             with open(cache, "r", encoding="utf-8") as f:
@@ -872,7 +963,7 @@ def _libretro_names(cdir):
                 return names
     except Exception:
         pass
-    req = urllib.request.Request(LIBRETRO_PSP_URL, headers={"User-Agent": "NXDeck"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NXDeck"})
     with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
         html = r.read(12 * 1024 * 1024).decode("utf-8", "ignore")
     names = [urllib.parse.unquote(n) for n in re.findall(r'href="([^"?/][^"]*\.png)"', html, flags=re.I)]
@@ -895,7 +986,17 @@ def _libretro_match(title, idx):
 
 
 def _psp_online(pending, cdir):
-    names = _libretro_names(cdir)
+    """Baja carátulas de libretro, agrupando por sistema (PSP / Switch)."""
+    made = 0
+    for name, cfg in ROM_SYSTEMS.items():
+        group = [e for e in pending if str(e.get("pkg", "")).startswith(cfg["prefix"])]
+        if group:
+            made += _online_one(group, cdir, cfg["libretro"], name)
+    return made
+
+
+def _online_one(pending, cdir, url, tag):
+    names = _libretro_names(cdir, url, tag)
     idx = {}
     for n in names:
         k = _cover_key(os.path.splitext(n)[0])
@@ -910,7 +1011,7 @@ def _psp_online(pending, cdir):
             _psp_log(f"sin caratula online: {e.get('name')}")
             continue
         try:
-            req = urllib.request.Request(LIBRETRO_PSP_URL + urllib.parse.quote(fname), headers={"User-Agent": "NXDeck"})
+            req = urllib.request.Request(url + urllib.parse.quote(fname), headers={"User-Agent": "NXDeck"})
             with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
                 data = r.read(4 * 1024 * 1024)
             if data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8":
@@ -929,8 +1030,8 @@ def fetch_psp_covers_async(entries=None, on_done=None, force=False):
     if IS_PC or _PSP_COVER_BUSY["v"]:
         return
     if entries is None:
-        entries = [x for x in (_get_app_config().get("imported_apps") or []) if x.get("psp_doc")]
-    entries = [e for e in entries if e.get("psp_doc")]
+        entries = [x for x in (_get_app_config().get("imported_apps") or []) if _rom_info(x)]
+    entries = [e for e in entries if _rom_info(e)]
     if not entries:
         return
     cdir = _psp_cover_dir()
@@ -968,7 +1069,7 @@ def fetch_psp_covers_async(entries=None, on_done=None, force=False):
             for e in todo:
                 base = os.path.join(cdir, e["pkg"])
                 data = None
-                if cr is not None and str(e.get("psp_file", "")).lower().endswith((".iso", ".pbp")):
+                if cr is not None and e.get("psp_doc") and str(e.get("psp_file", "")).lower().endswith((".iso", ".pbp")):
                     try:
                         uri = DC.buildDocumentUriUsingTree(Uri.parse(e["psp_tree"]), e["psp_doc"])
                         pfd = cr.openFileDescriptor(uri, "r")
@@ -2284,8 +2385,8 @@ def launch(data):
 
     record_launch(data)
 
-    if data.get("psp_doc"):
-        if is_pc_mode() or not launch_psp(data):
+    if _rom_info(data):
+        if is_pc_mode() or not launch_rom(data):
             play_sound("Error.wav")
         return
 
@@ -2806,6 +2907,174 @@ class CloseGameDialogMixin:
     def _dlg_move(self, delta):
         self._dlg_sel = max(0, min(1, self._dlg_sel + delta))
         self._dlg_paint()
+
+
+# ── Cartel "¿Querés actualizar?" al abrir la app ─────────────────────────────
+_UPD_STATE = {"open": False}
+
+
+def show_update_dialog(version, apk_url):
+    """Cartel sobre cualquier pantalla. Se maneja con toque, teclado o mando (A = actualizar, B = ahora no)."""
+    if _UPD_STATE["open"] or IS_PC:
+        return
+    _UPD_STATE["open"] = True
+    _TEXT_MODALS[0] += 1      # las pantallas de atras dejan de leer teclado y mando
+    play_sound("Enter & Back.wav")
+
+    dlg = _Scrim(size_hint=(1, 1))
+    with dlg.canvas.before:
+        Color(0, 0, 0, 0.72)
+        bg = Rectangle(pos=dlg.pos, size=dlg.size)
+    dlg.bind(pos=lambda *a: setattr(bg, "pos", dlg.pos), size=lambda *a: setattr(bg, "size", dlg.size))
+
+    panel = BoxLayout(orientation="vertical", size_hint=(None, None), size=(dp(440), dp(236)),
+                      padding=dp(18), spacing=dp(8), pos_hint={"center_x": 0.5, "center_y": 0.5})
+    with panel.canvas.before:
+        Color(0.11, 0.12, 0.16, 1)
+        pbg = RoundedRectangle(pos=panel.pos, size=panel.size, radius=[dp(10)])
+        Color(SEL_CYAN[0], SEL_CYAN[1], SEL_CYAN[2], 1)
+        pline = Line(rounded_rectangle=[panel.x, panel.y, panel.width, panel.height, dp(10)], width=dp(1.6))
+    panel.bind(
+        pos=lambda *a: (setattr(pbg, "pos", panel.pos),
+                        setattr(pline, "rounded_rectangle", [panel.x, panel.y, panel.width, panel.height, dp(10)])),
+        size=lambda *a: (setattr(pbg, "size", panel.size),
+                         setattr(pline, "rounded_rectangle", [panel.x, panel.y, panel.width, panel.height, dp(10)])))
+
+    panel.add_widget(Label(text="¿Querés actualizar NXDeck?", font_size=dp(21), bold=True,
+                           color=(1, 1, 1, 1), size_hint=(1, None), height=dp(36)))
+    msg = Label(text=f"Hay una versión nueva: v{version}\nTenés la v{CURRENT_VERSION}.",
+                font_size=dp(15), color=SEL_CYAN, size_hint=(1, 1), halign="center", valign="middle")
+    msg.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+    panel.add_widget(msg)
+
+    row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(48), spacing=dp(12))
+    b_yes = Button(text="Actualizar", font_size=dp(16), bold=True, background_normal="", background_down="",
+                   color=(1, 1, 1, 1))
+    b_no = Button(text="Ahora no", font_size=dp(16), bold=True, background_normal="", background_down="",
+                  color=(1, 1, 1, 1))
+    row.add_widget(b_yes)
+    row.add_widget(b_no)
+    panel.add_widget(row)
+    dlg.add_widget(panel)
+
+    st = {"sel": 0, "busy": False, "closed": False}
+
+    def paint():
+        b_yes.background_color = (0.04, 0.72, 0.90, 1) if st["sel"] == 0 else (0.20, 0.22, 0.28, 1)
+        b_no.background_color = (0.04, 0.72, 0.90, 1) if st["sel"] == 1 else (0.20, 0.22, 0.28, 1)
+        if st["busy"]:
+            b_yes.background_color = (0.16, 0.18, 0.22, 1)
+
+    def close(*a):
+        if st["closed"]:
+            return
+        st["closed"] = True
+        try:
+            Window.unbind(on_key_down=on_key, on_joy_button_down=on_joy, on_joy_hat=on_hat)
+        except Exception:
+            pass
+        try:
+            Window.remove_widget(dlg)
+        except Exception:
+            pass
+        _TEXT_MODALS[0] = max(0, _TEXT_MODALS[0] - 1)
+        _UPD_STATE["open"] = False
+
+    def progress(text):
+        if st["closed"]:
+            return
+        msg.text = text
+        low = text.lower()
+        if low.startswith("error") or "navegador" in low or low.startswith("instalador"):
+            Clock.schedule_once(close, 7.0)
+
+    def do_update(*a):
+        if st["busy"]:
+            return
+        if not apk_url:
+            progress("Error: la release no tiene archivo APK")
+            return
+        st["busy"] = True
+        st["sel"] = 1
+        b_yes.disabled = True
+        b_no.text = "Cerrar"
+        msg.text = "Descargando..."
+        paint()
+        play_sound("Run Title.wav")
+        download_and_install_update(apk_url, progress)
+
+    def confirm():
+        if st["sel"] == 0 and not st["busy"]:
+            do_update()
+        else:
+            close()
+
+    def move(d):
+        if st["busy"]:
+            return
+        st["sel"] = max(0, min(1, st["sel"] + d))
+        paint()
+
+    def on_key(window, key, scancode, codepoint, modifier):
+        if key in (276, ord("a")):
+            move(-1)
+        elif key in (275, ord("d")):
+            move(1)
+        elif key in (13, ord("z"), ord(" ")):
+            confirm()
+        elif key == 27:
+            close()
+        else:
+            return False
+        return True
+
+    def on_joy(window, stickid, buttonid):
+        b = joy_canon(buttonid)
+        if b == 0:
+            confirm()
+        elif b == 1:
+            close()
+        elif b == 13:
+            move(-1)
+        elif b == 14:
+            move(1)
+        return True
+
+    def on_hat(window, stickid, hatid, value):
+        x, _ = value
+        if x < 0:
+            move(-1)
+        elif x > 0:
+            move(1)
+        return True
+
+    b_yes.bind(on_release=do_update)
+    b_no.bind(on_release=close)
+    paint()
+    Window.bind(on_key_down=on_key, on_joy_button_down=on_joy, on_joy_hat=on_hat)
+    Window.add_widget(dlg)
+
+
+def startup_update_check(app):
+    """Al abrir la app busca una release nueva en GitHub y, si hay, muestra el cartel."""
+    if IS_PC or not app.config_data.get("auto_update_check", True):
+        return
+
+    def cb(has_update, tag, apk_url):
+        if not has_update or not apk_url:
+            return
+        tries = [0]
+
+        def try_show(dt):
+            tries[0] += 1
+            sm = app.root
+            if sm is not None and sm.current != "boot":
+                show_update_dialog(tag, apk_url)
+            elif tries[0] < 40:
+                Clock.schedule_once(try_show, 1.0)   # espera a que termine la pantalla de inicio
+        Clock.schedule_once(try_show, 0.5)
+
+    check_github_update(CURRENT_VERSION, GITHUB_OWNER, GITHUB_REPO, cb)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -6713,8 +6982,8 @@ class ImportAppsScreen(Screen):
         self._selected_idx = 0
         self._rows = []
         self._scan_id = 0
-        self._psp_found = 0
-        self._psp_folders = 0
+        self._found = {"psp": 0, "nsw": 0}
+        self._nfold = {"psp": 0, "nsw": 0}
         self._build()
         Window.bind(on_key_down=self._key, on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat)
 
@@ -6747,7 +7016,7 @@ class ImportAppsScreen(Screen):
         self._info.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._info)
 
-        self._scroll = ScrollView(size_hint=(0.88, 0.56), pos_hint={"center_x": 0.5, "y": 0.20})
+        self._scroll = ScrollView(size_hint=(0.88, None), pos_hint={"center_x": 0.5}, height=dp(180))
         self._list_box = GridLayout(cols=1, spacing=dp(8), size_hint_y=None, padding=[dp(8), dp(8)])
         self._list_box.bind(minimum_height=self._list_box.setter("height"))
         self._scroll.add_widget(self._list_box)
@@ -6755,7 +7024,7 @@ class ImportAppsScreen(Screen):
 
         # Barra inferior: añadir por paquete + reescanear
         bottom = BoxLayout(orientation="horizontal", size_hint=(0.88, None), height=dp(46),
-                           spacing=dp(8), pos_hint={"center_x": 0.5, "y": 0.05})
+                           spacing=dp(8), pos_hint={"center_x": 0.5}, y=dp(10))
         self._pkg_input = TextInput(
             hint_text="Buscar por nombre (ej: Moonlight) o paquete (ej: com.limelight)", multiline=False,
             write_tab=False, font_size=dp(14), padding=[dp(10), dp(12)],
@@ -6774,15 +7043,26 @@ class ImportAppsScreen(Screen):
         btn_rescan.bind(on_release=lambda *a: self._scan_apps())
         bottom.add_widget(btn_rescan)
 
-        btn_psp = Button(text="Carpeta PSP", size_hint=(None, 1), width=dp(125),
-                         background_normal="", background_color=(0.45, 0.32, 0.80, 1), color=WHITE, bold=True)
-        btn_psp.bind(on_release=lambda *a: self._pick_psp())
-        bottom.add_widget(btn_psp)
+        # Fila de juegos: PSP (PPSSPP) y Switch (Eden)
+        roms = BoxLayout(orientation="horizontal", size_hint=(0.88, None), height=dp(40),
+                         spacing=dp(8), pos_hint={"center_x": 0.5}, y=dp(64))
+        for text, col, fn in (
+            ("Carpeta PSP", (0.45, 0.32, 0.80, 1), lambda *a: self._pick_rom("psp")),
+            ("Todos PSP", (0.30, 0.30, 0.36, 1), lambda *a: self._add_all_roms("psp")),
+            ("Carpeta Switch", (0.80, 0.20, 0.25, 1), lambda *a: self._pick_rom("nsw")),
+            ("Todos Switch", (0.30, 0.30, 0.36, 1), lambda *a: self._add_all_roms("nsw")),
+        ):
+            bt = Button(text=text, background_normal="", background_color=col, color=WHITE, bold=True,
+                        font_size=dp(14))
+            bt.bind(on_release=fn)
+            roms.add_widget(bt)
+        root.add_widget(roms)
 
-        btn_psp_all = Button(text="Todos PSP", size_hint=(None, 1), width=dp(105),
-                             background_normal="", background_color=(0.30, 0.30, 0.36, 1), color=WHITE, bold=True)
-        btn_psp_all.bind(on_release=lambda *a: self._add_all_psp())
-        bottom.add_widget(btn_psp_all)
+        def _lay(*a):
+            self._scroll.y = dp(112)
+            self._scroll.height = max(dp(90), root.height * 0.76 - dp(112))
+        root.bind(size=_lay)
+        _lay()
         root.add_widget(bottom)
 
         self.add_widget(root)
@@ -6819,27 +7099,28 @@ class ImportAppsScreen(Screen):
                     diag = ["modo PC"]
                 else:
                     apps, diag = scan_installed_apps()
-                    folders = list(_get_app_config().get("psp_folders") or [])
-                    found = 0
-                    for tree in folders:
-                        roms, perr = scan_psp_folder(tree)
-                        if perr:
-                            diag.append(f"PSP: {perr}")
-                        have = {a["pkg"] for a in apps}
-                        for r in roms:
-                            if r["pkg"] not in have:
-                                apps.append(r)
-                                have.add(r["pkg"])
-                                found += 1
-                    self._psp_folders = len(folders)
-                    self._psp_found = found
+                    have = {a["pkg"] for a in apps}
+                    for sysname in ("psp", "nsw"):
+                        folders = list(_get_app_config().get(sysname + "_folders") or [])
+                        found = 0
+                        for tree in folders:
+                            roms, perr = scan_rom_folder(sysname, tree)
+                            if perr:
+                                diag.append(f"{sysname}: {perr}")
+                            for r in roms:
+                                if r["pkg"] not in have:
+                                    apps.append(r)
+                                    have.add(r["pkg"])
+                                    found += 1
+                        self._nfold[sysname] = len(folders)
+                        self._found[sysname] = found
             except Exception as e:
                 apps, diag = [], [f"scan: {e}"]
             Clock.schedule_once(lambda dt: self._apply_scan(sid, apps, diag), 0)
             try:
                 fetch_psp_covers_async(
-                    [a for a in apps if a.get("psp_doc")], force=True,
-                    on_done=lambda n: setattr(self._info, "text", f"Carátulas de PSP nuevas: {n}" if n else "No se encontraron carátulas nuevas (revisá la conexión)"))
+                    [a for a in apps if _rom_info(a)], force=True,
+                    on_done=lambda n: setattr(self._info, "text", f"Carátulas nuevas: {n}" if n else "No se encontraron carátulas nuevas (revisá la conexión)"))
             except Exception as e:
                 print(f"covers: {e}")
 
@@ -6856,9 +7137,11 @@ class ImportAppsScreen(Screen):
         self._selected_idx = 0
         if apps:
             psp_note = ""
-            if self._psp_folders:
-                psp_note = (f" Juegos de PSP: {self._psp_found}." if self._psp_found else
-                            " No encontré ROMs de PSP en la carpeta (.iso .cso .zso .pbp .chd).")
+            for sysname, exts in (("psp", ".iso .cso .zso .pbp .chd"), ("nsw", ".nsp .xci")):
+                if self._nfold[sysname]:
+                    lab = ROM_SYSTEMS[sysname]["label"]
+                    psp_note += (f" Juegos de {lab}: {self._found[sysname]}." if self._found[sysname] else
+                                 f" No encontré juegos de {lab} en la carpeta ({exts}).")
             self._info.text = f"{len(apps)} aplicaciones encontradas.{psp_note} Buscá por nombre abajo o elegí las que querés ver en el menú."
         else:
             self._info.text = ("No se encontraron aplicaciones.  " + " | ".join(diag))[:260]
@@ -6874,7 +7157,8 @@ class ImportAppsScreen(Screen):
         """q ya viene normalizado. Cada palabra tiene que estar en el nombre o en el paquete."""
         if not q:
             return True
-        hay = _norm_text(app_item.get("name", "")) + " " + _norm_text(_pkg_base(app_item.get("pkg")))
+        hay = (_norm_text(app_item.get("name", "")) + " " + _norm_text(_pkg_base(app_item.get("pkg")))
+               + " " + _norm_text(_rom_label(app_item)))
         return all(tok in hay for tok in q.split())
 
     def _on_query(self, *a):
@@ -6916,7 +7200,7 @@ class ImportAppsScreen(Screen):
             row.bind(pos=lambda inst, val, r=bg_rect: setattr(r, "pos", val),
                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
-            lbl = Label(text=("[PSP] " if app_item.get("psp_doc") else "") + app_item["name"], font_size=dp(15), color=TEXT_MAIN,
+            lbl = Label(text=(f"[{_rom_label(app_item)}] " if _rom_info(app_item) else "") + app_item["name"], font_size=dp(15), color=TEXT_MAIN,
                         halign="left", valign="middle", shorten=True, shorten_from="right")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             row.add_widget(lbl)
@@ -6996,16 +7280,18 @@ class ImportAppsScreen(Screen):
         self._info.text = f"{item['name']}: {'añadida al menú' if added else 'quitada del menú'}"
         reload_home_screens(self.manager)
 
-    def _pick_psp(self):
+    def _pick_rom(self, sysname):
         play_sound("moverse entre tarjetas.wav")
-        if not _ppsspp_package() and not is_pc_mode():
-            self._info.text = "PPSSPP no está instalado: sin él no se pueden lanzar juegos de PSP (igual podés importarlos)."
+        lab = ROM_SYSTEMS[sysname]["label"]
+        if not is_pc_mode() and not _emu_target(sysname)[0]:
+            emu = "PPSSPP" if sysname == "psp" else "Eden"
+            self._info.text = f"{emu} no está instalado: sin él no se pueden lanzar juegos de {lab} (igual podés importarlos)."
         else:
-            self._info.text = "Elegí la carpeta donde tenés tus juegos de PSP (ISO, CSO, PBP...)"
+            self._info.text = f"Elegí la carpeta donde tenés tus juegos de {lab}"
         self._pkg_input.focus = False
-        pick_psp_folder(self._on_psp_folder)
+        pick_rom_folder(lambda uri, err=None, s_=sysname: self._on_rom_folder(s_, uri, err))
 
-    def _on_psp_folder(self, uri, err=None):
+    def _on_rom_folder(self, sysname, uri, err=None):
         if err:
             play_sound("Error.wav")
             self._info.text = err
@@ -7015,21 +7301,23 @@ class ImportAppsScreen(Screen):
             return
         app = App.get_running_app()
         if app:
-            folders = list(app.config_data.get("psp_folders") or [])
+            key = sysname + "_folders"
+            folders = list(app.config_data.get(key) or [])
             if uri not in folders:
                 folders.append(uri)
-                app.config_data["psp_folders"] = folders
+                app.config_data[key] = folders
                 app.save_config()
         self._pkg_input.text = ""
         self._scan_apps()
 
-    def _add_all_psp(self):
-        """Suma al menú todos los juegos de PSP que se ven en la lista (respeta el buscador)."""
-        items = [a for a in self._view if a.get("psp_doc")]
+    def _add_all_roms(self, sysname):
+        """Suma al menú todos los juegos de ese sistema que se ven en la lista (respeta el buscador)."""
+        lab = ROM_SYSTEMS[sysname]["label"]
+        items = [a for a in self._view if a.get(sysname + "_doc")]
         app = App.get_running_app()
         if not items or not app:
             play_sound("Error.wav")
-            self._info.text = "No hay juegos de PSP en la lista. Elegí una carpeta con \"Carpeta PSP\"."
+            self._info.text = f"No hay juegos de {lab} en la lista. Elegí una carpeta con \"Carpeta {lab}\"."
             return
         imported = list(app.config_data.get("imported_apps") or [])
         have = {_pkg_base(x.get("pkg")) for x in imported}
@@ -7044,7 +7332,8 @@ class ImportAppsScreen(Screen):
         app.save_config()
         reload_home_screens(self.manager)
         self._populate()
-        self._info.text = f"{n} juego(s) de PSP añadidos al menú (están en Todas las apps)" if n else "Esos juegos ya estaban en el menú"
+        self._info.text = (f"{n} juego(s) de {lab} añadidos al menú (están en Todas las apps)" if n
+                           else "Esos juegos ya estaban en el menú")
 
     def _add_manual(self):
         """Enter / + Añadir: suma la primera coincidencia por nombre o paquete.
@@ -7118,7 +7407,9 @@ class ImportAppsScreen(Screen):
         elif buttonid == 3:
             self._scan_apps()
         elif buttonid == 2:
-            self._pick_psp()
+            self._pick_rom("psp")
+        elif buttonid == 5:
+            self._pick_rom("nsw")
         elif buttonid == 11:
             self._move(-1)
         elif buttonid == 12:
@@ -7467,6 +7758,8 @@ class SettingsScreen(Screen):
                 
                 check_github_update(CURRENT_VERSION, GITHUB_OWNER, GITHUB_REPO, cb)
 
+            row_toggle("Buscar actualizaciones al abrir la app", cfg.get("auto_update_check", True),
+                       self._set_auto_update)
             row_button("Buscar actualizaciones (OTA)", check_updates_action, accent=True)
 
     def _open_system(self, kind):
@@ -7494,6 +7787,15 @@ class SettingsScreen(Screen):
         app.config_data["sound_enabled"] = bool(v)
         app.save_config()
         self._toast_msg(f"Efectos de sonido: {'ACTIVADOS' if v else 'DESACTIVADOS'}")
+
+    def _set_auto_update(self, v):
+        play_sound("Enter & Back.wav")
+        app = App.get_running_app()
+        if not app:
+            return
+        app.config_data["auto_update_check"] = bool(v)
+        app.save_config()
+        self._toast_msg(f"Buscar actualizaciones al abrir: {'ACTIVADO' if v else 'DESACTIVADO'}")
 
     def _set_overlay_autostart(self, v):
         play_sound("Enter & Back.wav")
@@ -8876,6 +9178,9 @@ class SwitchLauncherApp(App):
             "hidden_apps": [],
             "sound_enabled": True,
             "overlay_autostart": True,
+            "auto_update_check": True,
+            "psp_folders": [],
+            "nsw_folders": [],
             "launcher_theme": "switch",
             "xmb_style": "ps3",
             "xmb_color": "auto",
@@ -9047,6 +9352,10 @@ class SwitchLauncherApp(App):
     def on_start(self):
         try:
             fetch_psp_covers_async()
+        except Exception:
+            pass
+        try:
+            Clock.schedule_once(lambda dt: startup_update_check(self), 3.0)
         except Exception:
             pass
         try:
