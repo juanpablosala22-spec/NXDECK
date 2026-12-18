@@ -697,10 +697,12 @@ def launch_psp(data):
     return False
 
 
-# ── Carátulas de PSP (ICON0.PNG que viene dentro del ISO / PBP) ──────────────
+# ── Carátulas de PSP: 1) ICON0.PNG del ISO/PBP, 2) si no hay, se bajan de internet ──
+LIBRETRO_PSP_URL = "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/"
 _PSP_COVER_TEX = {}
 _PSP_COVER_NONE = set()
 _PSP_COVER_BUSY = {"v": False}
+_PSP_PREP = {"v": False}
 
 
 def _psp_cover_dir():
@@ -710,21 +712,88 @@ def _psp_cover_dir():
     return d
 
 
-def _psp_cover_texture(pkg_name):
-    key = str(pkg_name).split("/", 1)[0]
-    if key in _PSP_COVER_TEX:
-        return _PSP_COVER_TEX[key]
-    if key in _PSP_COVER_NONE:
-        return None
+def _psp_log(msg):
+    print("PSP covers: " + str(msg))
     try:
-        path = os.path.join(_psp_cover_dir(), key + ".png")
-        if os.path.exists(path):
-            tex = CoreImage(path).texture
-            _PSP_COVER_TEX[key] = tex
-            return tex
+        with open(os.path.join(_psp_cover_dir(), "log.txt"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
     except Exception:
         pass
+
+
+def _compose_square(tex, size=256):
+    """Mete la imagen entera, centrada, en un cuadrado oscuro (las tarjetas son cuadradas)."""
+    from kivy.graphics import Fbo, Rectangle as _R, Color as _C
+    fbo = Fbo(size=(size, size))
+    with fbo:
+        _C(0.063, 0.078, 0.125, 1)
+        _R(size=(size, size))
+        _C(1, 1, 1, 1)
+        w, h = tex.size
+        sc = min(size / float(w), size / float(h))
+        dw, dh = w * sc, h * sc
+        _R(texture=tex, pos=((size - dw) / 2.0, (size - dh) / 2.0), size=(dw, dh))
+    fbo.draw()
+    out = fbo.texture
+    out.min_filter = "linear"
+    out.mag_filter = "linear"
+    return out, fbo
+
+
+def _psp_prepare(dt=0):
+    """Carga las carátulas guardadas como texturas (en el hilo de Kivy)."""
+    _PSP_PREP["v"] = False
+    new = 0
+    try:
+        d = _psp_cover_dir()
+        for fn in os.listdir(d):
+            if not fn.endswith(".img"):
+                continue
+            key = fn[:-4]
+            if key in _PSP_COVER_TEX:
+                continue
+            try:
+                with open(os.path.join(d, fn), "rb") as f:
+                    data = f.read()
+                ext = "png" if data[:4] == b"\x89PNG" else "jpg"
+                from io import BytesIO
+                tex = CoreImage(BytesIO(data), ext=ext).texture
+                out, fbo = _compose_square(tex)
+                _PSP_COVER_TEX[key] = (out, fbo)
+                _PSP_COVER_NONE.discard(key)
+                new += 1
+            except Exception as e:
+                _psp_log(f"textura {fn}: {e}")
+    except Exception as e:
+        _psp_log(f"prepare: {e}")
+    if new:
+        try:
+            app = App.get_running_app()
+            if app and app.root:
+                reload_home_screens(app.root)
+        except Exception:
+            pass
+
+
+def _psp_schedule_prepare():
+    if not _PSP_PREP["v"]:
+        _PSP_PREP["v"] = True
+        Clock.schedule_once(_psp_prepare, 0)
+
+
+def _psp_cover_texture(pkg_name):
+    key = str(pkg_name).split("/", 1)[0]
+    hit = _PSP_COVER_TEX.get(key)
+    if hit is not None:
+        return hit[0]
+    if key in _PSP_COVER_NONE:
+        return None
     _PSP_COVER_NONE.add(key)
+    try:
+        if os.path.exists(os.path.join(_psp_cover_dir(), key + ".img")):
+            _psp_schedule_prepare()   # se arma fuera del dibujo y despues se refresca el menu
+    except Exception:
+        pass
     return None
 
 
@@ -778,37 +847,84 @@ def _pbp_read_icon(f):
     return f.read(b - a)
 
 
-def _psp_save_cover(png_bytes, dest):
-    """Mete el ICON0 (144x80) en un cuadrado 192x192 con fondo oscuro y lo guarda como PNG."""
-    from jnius import autoclass
-    Bitmap = autoclass("android.graphics.Bitmap")
-    BitmapConfig = autoclass("android.graphics.Bitmap$Config")
-    BitmapFactory = autoclass("android.graphics.BitmapFactory")
-    Canvas = autoclass("android.graphics.Canvas")
-    Rect = autoclass("android.graphics.Rect")
-    Paint = autoclass("android.graphics.Paint")
-    GColor = autoclass("android.graphics.Color")
-    CompressFormat = autoclass("android.graphics.Bitmap$CompressFormat")
-    FileOutputStream = autoclass("java.io.FileOutputStream")
-    bmp = BitmapFactory.decodeByteArray(png_bytes, 0, len(png_bytes))
-    if bmp is None:
-        return False
-    size = 192
-    out = Bitmap.createBitmap(size, size, BitmapConfig.ARGB_8888)
-    canvas = Canvas(out)
-    canvas.drawColor(GColor.rgb(16, 20, 32))
-    w, h = int(bmp.getWidth()), int(bmp.getHeight())
-    dh = max(1, int(h * size / float(w)))
-    top = (size - dh) // 2
-    canvas.drawBitmap(bmp, None, Rect(0, top, size, top + dh), Paint(2))
-    fos = FileOutputStream(dest)
-    out.compress(CompressFormat.PNG, 100, fos)
-    fos.close()
-    return True
+def _cover_key(name):
+    t = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii").lower()
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", t)
+    return re.sub(r"[^a-z0-9]+", "", t)
 
 
-def fetch_psp_covers_async(entries=None, on_done=None):
-    """Saca las carátulas en segundo plano. entries=None -> los juegos PSP ya importados.
+def _region_rank(fname):
+    low = fname.lower()
+    for i, tag in enumerate(("(usa", "(europe", "(world", "(japan")):
+        if tag in low:
+            return i
+    return 9
+
+
+def _libretro_names(cdir):
+    """Lista de archivos de caratulas de PSP en libretro (se guarda 7 dias)."""
+    cache = os.path.join(cdir, "libretro_index.json")
+    try:
+        if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 7 * 86400:
+            with open(cache, "r", encoding="utf-8") as f:
+                names = json.load(f)
+            if names:
+                return names
+    except Exception:
+        pass
+    req = urllib.request.Request(LIBRETRO_PSP_URL, headers={"User-Agent": "NXDeck"})
+    with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
+        html = r.read(12 * 1024 * 1024).decode("utf-8", "ignore")
+    names = [urllib.parse.unquote(n) for n in re.findall(r'href="([^"?/][^"]*\.png)"', html, flags=re.I)]
+    if not names:
+        raise RuntimeError("el indice de libretro vino vacio")
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(names, f)
+    return names
+
+
+def _libretro_match(title, idx):
+    key = _cover_key(title)
+    if not key:
+        return None
+    if key in idx:
+        return idx[key]
+    import difflib
+    close = difflib.get_close_matches(key, list(idx.keys()), n=1, cutoff=0.86)
+    return idx[close[0]] if close else None
+
+
+def _psp_online(pending, cdir):
+    names = _libretro_names(cdir)
+    idx = {}
+    for n in names:
+        k = _cover_key(os.path.splitext(n)[0])
+        if k and (k not in idx or _region_rank(n) < _region_rank(idx[k])):
+            idx[k] = n
+    made = 0
+    for e in pending:
+        base = os.path.join(cdir, e["pkg"])
+        fname = _libretro_match(e.get("name"), idx)
+        if not fname:
+            open(base + ".miss2", "w").close()
+            _psp_log(f"sin caratula online: {e.get('name')}")
+            continue
+        try:
+            req = urllib.request.Request(LIBRETRO_PSP_URL + urllib.parse.quote(fname), headers={"User-Agent": "NXDeck"})
+            with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
+                data = r.read(4 * 1024 * 1024)
+            if data[:4] == b"\x89PNG" or data[:2] == b"\xff\xd8":
+                with open(base + ".img", "wb") as f:
+                    f.write(data)
+                made += 1
+        except Exception as ex:
+            _psp_log(f"descarga {fname}: {ex}")
+    return made
+
+
+def fetch_psp_covers_async(entries=None, on_done=None, force=False):
+    """Busca las carátulas en segundo plano. entries=None -> los juegos PSP ya importados.
+    force=True borra las marcas de 'no encontrada' y vuelve a probar.
     on_done(cantidad_nueva) se llama en el hilo de Kivy."""
     if IS_PC or _PSP_COVER_BUSY["v"]:
         return
@@ -818,13 +934,20 @@ def fetch_psp_covers_async(entries=None, on_done=None):
     if not entries:
         return
     cdir = _psp_cover_dir()
+    if force:
+        for fn in os.listdir(cdir):
+            if fn.endswith(".miss2"):
+                try:
+                    os.remove(os.path.join(cdir, fn))
+                except Exception:
+                    pass
     todo = []
     for e in entries:
         base = os.path.join(cdir, e["pkg"])
-        if os.path.exists(base + ".png") or os.path.exists(base + ".none"):
-            continue
-        if str(e.get("psp_file", "")).lower().endswith((".iso", ".pbp")):
+        if not os.path.exists(base + ".img") and not os.path.exists(base + ".miss2"):
             todo.append(e)
+    # las que ya estan guardadas pero sin textura cargada
+    _psp_schedule_prepare()
     if not todo:
         return
     _PSP_COVER_BUSY["v"] = True
@@ -832,52 +955,54 @@ def fetch_psp_covers_async(entries=None, on_done=None):
     def worker():
         made = 0
         try:
-            from jnius import autoclass
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Uri = autoclass("android.net.Uri")
-            DC = autoclass("android.provider.DocumentsContract")
-            cr = PythonActivity.mActivity.getContentResolver()
+            cr = Uri = DC = None
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                Uri = autoclass("android.net.Uri")
+                DC = autoclass("android.provider.DocumentsContract")
+                cr = PythonActivity.mActivity.getContentResolver()
+            except Exception as ex:
+                _psp_log(f"jnius: {ex}")
+            pending = []
             for e in todo:
                 base = os.path.join(cdir, e["pkg"])
-                ok = False
-                try:
-                    uri = DC.buildDocumentUriUsingTree(Uri.parse(e["psp_tree"]), e["psp_doc"])
-                    pfd = cr.openFileDescriptor(uri, "r")
-                    f = os.fdopen(pfd.detachFd(), "rb")
+                data = None
+                if cr is not None and str(e.get("psp_file", "")).lower().endswith((".iso", ".pbp")):
                     try:
-                        if str(e["psp_file"]).lower().endswith(".pbp"):
-                            data = _pbp_read_icon(f)
-                        else:
-                            data = _iso_read_icon(f)
-                    finally:
-                        f.close()
-                    if data and data[:4] == b"\x89PNG":
-                        ok = _psp_save_cover(data, base + ".png")
-                except Exception as ex:
-                    print(f"cover {e.get('name')}: {ex}")
-                if ok:
+                        uri = DC.buildDocumentUriUsingTree(Uri.parse(e["psp_tree"]), e["psp_doc"])
+                        pfd = cr.openFileDescriptor(uri, "r")
+                        f = os.fdopen(pfd.detachFd(), "rb")
+                        try:
+                            data = _pbp_read_icon(f) if str(e["psp_file"]).lower().endswith(".pbp") else _iso_read_icon(f)
+                        finally:
+                            f.close()
+                        if data and data[:4] != b"\x89PNG":
+                            data = None
+                    except Exception as ex:
+                        _psp_log(f"local {e.get('name')}: {ex}")
+                if data:
+                    with open(base + ".img", "wb") as f:
+                        f.write(data)
                     made += 1
                 else:
-                    try:
-                        open(base + ".none", "w").close()
-                    except Exception:
-                        pass
+                    pending.append(e)
+            if pending:
+                try:
+                    made += _psp_online(pending, cdir)
+                except Exception as ex:
+                    _psp_log(f"online: {ex}")
+        except Exception as ex:
+            _psp_log(f"worker: {ex}")
         finally:
             _PSP_COVER_BUSY["v"] = False
-            if made:
-                _PSP_COVER_NONE.clear()
-                _PSP_COVER_TEX.clear()
 
-                def done(dt):
-                    try:
-                        app = App.get_running_app()
-                        if app and app.root:
-                            reload_home_screens(app.root)
-                    except Exception:
-                        pass
-                    if on_done:
-                        on_done(made)
-                Clock.schedule_once(done, 0)
+            def done(dt):
+                _PSP_COVER_NONE.clear()
+                _psp_prepare(0)
+                if on_done:
+                    on_done(made)
+            Clock.schedule_once(done, 0)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -6712,7 +6837,9 @@ class ImportAppsScreen(Screen):
                 apps, diag = [], [f"scan: {e}"]
             Clock.schedule_once(lambda dt: self._apply_scan(sid, apps, diag), 0)
             try:
-                fetch_psp_covers_async([a for a in apps if a.get("psp_doc")])
+                fetch_psp_covers_async(
+                    [a for a in apps if a.get("psp_doc")], force=True,
+                    on_done=lambda n: setattr(self._info, "text", f"Carátulas de PSP nuevas: {n}" if n else "No se encontraron carátulas nuevas (revisá la conexión)"))
             except Exception as e:
                 print(f"covers: {e}")
 
