@@ -18,6 +18,7 @@ import threading
 import time
 import re
 import unicodedata
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 
 from kivy.app import App
@@ -72,7 +73,7 @@ _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
 # Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
-WHATS_NEW = "Novedades: tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
+WHATS_NEW = "Novedades: juegos de PSP (elegís una carpeta y se lanzan directo en PPSSPP), tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -245,6 +246,8 @@ def _icon_texture(name):
 def _android_package_texture(pkg_name):
     if not pkg_name:
         return None
+    if str(pkg_name).startswith("psp."):
+        pkg_name = _ppsspp_package() or pkg_name
     base_pkg = pkg_name.split("/", 1)[0]
     if base_pkg in _ANDROID_PKG_TEX_CACHE:
         return _ANDROID_PKG_TEX_CACHE[base_pkg]
@@ -490,6 +493,205 @@ def resolve_package_entry(pkg):
         return _make_app_entry(pkg, label), None
     except Exception as e:
         return None, f"Error: {e}"
+
+
+# ── Juegos de PSP (se lanzan directo en PPSSPP) ──────────────────────────────
+PPSSPP_PACKAGES = ("org.ppsspp.ppsspp", "org.ppsspp.ppssppgold")
+PPSSPP_ACTIVITY = "org.ppsspp.ppsspp.PpssppActivity"
+PSP_EXTS = (".iso", ".cso", ".zso", ".pbp", ".chd")
+PSP_SKIP_DIRS = {"savedata", "ppsspp_state", "system", "textures", "cheats", "plugins", "cache", "dump", "shaders"}
+_PPSSPP_PKG = {"v": None}
+
+
+def _ppsspp_package():
+    """Paquete de PPSSPP instalado (gratis o Gold) o None."""
+    if _PPSSPP_PKG["v"]:
+        return _PPSSPP_PKG["v"]
+    if IS_PC:
+        return None
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        pm = PythonActivity.mActivity.getPackageManager()
+        for p in PPSSPP_PACKAGES:
+            if pm.getLaunchIntentForPackage(p) is not None:
+                _PPSSPP_PKG["v"] = p
+                return p
+    except Exception as e:
+        print(f"PPSSPP: {e}")
+    return None
+
+
+def _psp_title(fname, parent=""):
+    base = os.path.splitext(fname)[0]
+    if base.lower() == "eboot" and parent:
+        base = parent
+    base = re.sub(r"_+", " ", base)
+    return re.sub(r"\s+", " ", base).strip() or fname
+
+
+def _make_psp_entry(tree_uri, doc_id, fname, parent=""):
+    return {
+        "name": _psp_title(fname, parent),
+        "icon": "android_app",
+        "color": [0.10, 0.12, 0.20, 1],
+        # clave unica sin "/" (se usa para horas, favoritos, nombres, orden...)
+        "pkg": "psp." + hashlib.md5(str(doc_id).encode("utf-8")).hexdigest()[:12],
+        "pc": None,
+        "imported": True,
+        "psp_tree": tree_uri,
+        "psp_doc": doc_id,
+        "psp_file": fname,
+    }
+
+
+def pick_psp_folder(on_done):
+    """Abre el selector de carpetas de Android. on_done(uri_o_None, error_o_None) en el hilo de Kivy.
+    El permiso queda guardado, asi que la carpeta se puede reescanear despues sin volver a elegirla."""
+    def finish(uri, err=None):
+        Clock.schedule_once(lambda dt: on_done(uri, err), 0)
+
+    if IS_PC:
+        finish(None, "Los juegos de PSP solo se importan en Android")
+        return
+    try:
+        from android import activity
+        from jnius import autoclass
+        Intent = autoclass("android.content.Intent")
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        REQ = 7422
+
+        def on_result(request_code, result_code, data):
+            if request_code != REQ:
+                return
+            try:
+                activity.unbind(on_activity_result=on_result)
+            except Exception:
+                pass
+            if result_code != -1 or data is None or data.getData() is None:
+                finish(None)
+                return
+            uri = data.getData()
+            try:
+                PythonActivity.mActivity.getContentResolver().takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            except Exception as e:
+                print(f"takePersistableUriPermission: {e}")
+            finish(str(uri.toString()))
+
+        activity.bind(on_activity_result=on_result)
+        intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        PythonActivity.mActivity.startActivityForResult(intent, REQ)
+    except Exception as e:
+        finish(None, f"No se pudo abrir el selector de carpetas: {e}")
+
+
+def scan_psp_folder(tree_uri, max_depth=5, limit=3000):
+    """Busca ROMs de PSP dentro de la carpeta elegida (y sus subcarpetas). -> (entradas, error)."""
+    entries = []
+    if IS_PC:
+        return entries, "modo PC"
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Uri = autoclass("android.net.Uri")
+        DC = autoclass("android.provider.DocumentsContract")
+        cr = PythonActivity.mActivity.getContentResolver()
+        tree = Uri.parse(tree_uri)
+        root_id = str(DC.getTreeDocumentId(tree))
+    except Exception as e:
+        return entries, f"init: {e}"
+
+    cols = ["document_id", "_display_name", "mime_type"]
+    DIR = "vnd.android.document/directory"
+    stack = [(root_id, "", 0)]
+    seen = set()
+    err = ""
+    while stack and len(entries) < limit:
+        doc_id, dname, depth = stack.pop()
+        cur = None
+        try:
+            kids = DC.buildChildDocumentsUriUsingTree(tree, doc_id)
+            cur = cr.query(kids, cols, None, None, None)
+            if cur is None:
+                continue
+            while cur.moveToNext():
+                cid = str(cur.getString(0) or "")
+                nm = str(cur.getString(1) or "")
+                mt = str(cur.getString(2) or "")
+                if not cid or not nm:
+                    continue
+                if mt == DIR:
+                    if depth < max_depth and not nm.startswith(".") and nm.lower() not in PSP_SKIP_DIRS:
+                        stack.append((cid, nm, depth + 1))
+                elif nm.lower().endswith(PSP_EXTS) and cid not in seen:
+                    seen.add(cid)
+                    entries.append(_make_psp_entry(tree_uri, cid, nm, dname))
+        except Exception as e:
+            err = str(e)
+        finally:
+            try:
+                if cur is not None:
+                    cur.close()
+            except Exception:
+                pass
+    entries.sort(key=lambda x: x["name"].lower())
+    return entries, err
+
+
+def _psp_real_path(tree_uri, doc_id):
+    """Ruta real del archivo (solo almacenamiento interno / SD). Se usa como plan B."""
+    try:
+        if not str(tree_uri).startswith("content://com.android.externalstorage.documents/"):
+            return ""
+        vol, _, rel = str(doc_id).partition(":")
+        if not rel:
+            return ""
+        return ("/storage/emulated/0/" if vol == "primary" else f"/storage/{vol}/") + rel
+    except Exception:
+        return ""
+
+
+def launch_psp(data):
+    """Abre el juego directo en PPSSPP. Devuelve True si se mando el pedido."""
+    pkg = _ppsspp_package()
+    if not pkg:
+        print("PPSSPP no esta instalado")
+        return False
+    name = data.get("name", "")
+    # Plan A: URI del documento con permiso de lectura temporal para PPSSPP
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        DC = autoclass("android.provider.DocumentsContract")
+        ComponentName = autoclass("android.content.ComponentName")
+        doc_uri = DC.buildDocumentUriUsingTree(Uri.parse(data["psp_tree"]), data["psp_doc"])
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.setComponent(ComponentName(pkg, PPSSPP_ACTIVITY))
+        intent.setData(doc_uri)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        PythonActivity.mActivity.startActivity(intent)
+        set_running_game(pkg, name)
+        return True
+    except Exception as e:
+        print(f"PSP plan A fallo: {e}")
+    # Plan B: ruta real del archivo con 'am start'
+    path = _psp_real_path(data.get("psp_tree"), data.get("psp_doc"))
+    if path:
+        try:
+            subprocess.Popen(
+                ["am", "start", "-a", "android.intent.action.VIEW", "-n", f"{pkg}/{PPSSPP_ACTIVITY}",
+                 "-d", "file://" + urllib.parse.quote(path, safe="/")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            set_running_game(pkg, name)
+            return True
+        except Exception as e:
+            print(f"PSP plan B fallo: {e}")
+    return False
 
 
 _OVERLAY_PENDING = {"v": False}
@@ -1768,6 +1970,11 @@ def launch(data):
             pass
 
     record_launch(data)
+
+    if data.get("psp_doc"):
+        if is_pc_mode() or not launch_psp(data):
+            play_sound("Error.wav")
+        return
 
     if is_pc_mode():
         pc = data.get("pc")
@@ -6193,6 +6400,8 @@ class ImportAppsScreen(Screen):
         self._selected_idx = 0
         self._rows = []
         self._scan_id = 0
+        self._psp_found = 0
+        self._psp_folders = 0
         self._build()
         Window.bind(on_key_down=self._key, on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat)
 
@@ -6251,6 +6460,16 @@ class ImportAppsScreen(Screen):
                             background_normal="", background_color=SEL_CYAN, color=WHITE, bold=True)
         btn_rescan.bind(on_release=lambda *a: self._scan_apps())
         bottom.add_widget(btn_rescan)
+
+        btn_psp = Button(text="Carpeta PSP", size_hint=(None, 1), width=dp(125),
+                         background_normal="", background_color=(0.45, 0.32, 0.80, 1), color=WHITE, bold=True)
+        btn_psp.bind(on_release=lambda *a: self._pick_psp())
+        bottom.add_widget(btn_psp)
+
+        btn_psp_all = Button(text="Todos PSP", size_hint=(None, 1), width=dp(105),
+                             background_normal="", background_color=(0.30, 0.30, 0.36, 1), color=WHITE, bold=True)
+        btn_psp_all.bind(on_release=lambda *a: self._add_all_psp())
+        bottom.add_widget(btn_psp_all)
         root.add_widget(bottom)
 
         self.add_widget(root)
@@ -6287,6 +6506,20 @@ class ImportAppsScreen(Screen):
                     diag = ["modo PC"]
                 else:
                     apps, diag = scan_installed_apps()
+                    folders = list(_get_app_config().get("psp_folders") or [])
+                    found = 0
+                    for tree in folders:
+                        roms, perr = scan_psp_folder(tree)
+                        if perr:
+                            diag.append(f"PSP: {perr}")
+                        have = {a["pkg"] for a in apps}
+                        for r in roms:
+                            if r["pkg"] not in have:
+                                apps.append(r)
+                                have.add(r["pkg"])
+                                found += 1
+                    self._psp_folders = len(folders)
+                    self._psp_found = found
             except Exception as e:
                 apps, diag = [], [f"scan: {e}"]
             Clock.schedule_once(lambda dt: self._apply_scan(sid, apps, diag), 0)
@@ -6303,7 +6536,11 @@ class ImportAppsScreen(Screen):
         self._installed = list(apps) + extras
         self._selected_idx = 0
         if apps:
-            self._info.text = f"{len(apps)} aplicaciones encontradas. Buscá por nombre abajo o elegí las que querés ver en el menú."
+            psp_note = ""
+            if self._psp_folders:
+                psp_note = (f" Juegos de PSP: {self._psp_found}." if self._psp_found else
+                            " No encontré ROMs de PSP en la carpeta (.iso .cso .zso .pbp .chd).")
+            self._info.text = f"{len(apps)} aplicaciones encontradas.{psp_note} Buscá por nombre abajo o elegí las que querés ver en el menú."
         else:
             self._info.text = ("No se encontraron aplicaciones.  " + " | ".join(diag))[:260]
         self._populate()
@@ -6360,7 +6597,7 @@ class ImportAppsScreen(Screen):
             row.bind(pos=lambda inst, val, r=bg_rect: setattr(r, "pos", val),
                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
-            lbl = Label(text=app_item["name"], font_size=dp(15), color=TEXT_MAIN,
+            lbl = Label(text=("[PSP] " if app_item.get("psp_doc") else "") + app_item["name"], font_size=dp(15), color=TEXT_MAIN,
                         halign="left", valign="middle", shorten=True, shorten_from="right")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             row.add_widget(lbl)
@@ -6440,6 +6677,56 @@ class ImportAppsScreen(Screen):
         self._info.text = f"{item['name']}: {'añadida al menú' if added else 'quitada del menú'}"
         reload_home_screens(self.manager)
 
+    def _pick_psp(self):
+        play_sound("moverse entre tarjetas.wav")
+        if not _ppsspp_package() and not is_pc_mode():
+            self._info.text = "PPSSPP no está instalado: sin él no se pueden lanzar juegos de PSP (igual podés importarlos)."
+        else:
+            self._info.text = "Elegí la carpeta donde tenés tus juegos de PSP (ISO, CSO, PBP...)"
+        self._pkg_input.focus = False
+        pick_psp_folder(self._on_psp_folder)
+
+    def _on_psp_folder(self, uri, err=None):
+        if err:
+            play_sound("Error.wav")
+            self._info.text = err
+            return
+        if not uri:
+            self._info.text = "No se eligió ninguna carpeta"
+            return
+        app = App.get_running_app()
+        if app:
+            folders = list(app.config_data.get("psp_folders") or [])
+            if uri not in folders:
+                folders.append(uri)
+                app.config_data["psp_folders"] = folders
+                app.save_config()
+        self._pkg_input.text = ""
+        self._scan_apps()
+
+    def _add_all_psp(self):
+        """Suma al menú todos los juegos de PSP que se ven en la lista (respeta el buscador)."""
+        items = [a for a in self._view if a.get("psp_doc")]
+        app = App.get_running_app()
+        if not items or not app:
+            play_sound("Error.wav")
+            self._info.text = "No hay juegos de PSP en la lista. Elegí una carpeta con \"Carpeta PSP\"."
+            return
+        imported = list(app.config_data.get("imported_apps") or [])
+        have = {_pkg_base(x.get("pkg")) for x in imported}
+        n = 0
+        for it in items:
+            base = _pkg_base(it["pkg"])
+            if base not in have:
+                imported.append(dict(it))
+                have.add(base)
+                n += 1
+        app.config_data["imported_apps"] = imported
+        app.save_config()
+        reload_home_screens(self.manager)
+        self._populate()
+        self._info.text = f"{n} juego(s) de PSP añadidos al menú (están en Todas las apps)" if n else "Esos juegos ya estaban en el menú"
+
     def _add_manual(self):
         """Enter / + Añadir: suma la primera coincidencia por nombre o paquete.
         Si no hay coincidencias y lo escrito parece un paquete, lo valida directo en el sistema."""
@@ -6511,6 +6798,8 @@ class ImportAppsScreen(Screen):
             self._go_back()
         elif buttonid == 3:
             self._scan_apps()
+        elif buttonid == 2:
+            self._pick_psp()
         elif buttonid == 11:
             self._move(-1)
         elif buttonid == 12:
