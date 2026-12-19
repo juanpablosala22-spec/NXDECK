@@ -73,7 +73,7 @@ _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
 # Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
-WHATS_NEW = "Novedades: juegos de PSP (PPSSPP) y de Switch (Eden) por carpeta con carátulas, aviso de actualización al abrir la app, tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
+WHATS_NEW = "Novedades: juegos de PSP (PPSSPP), Switch (Eden) y GameHub por carpeta, aviso de actualización al abrir la app, tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -515,8 +515,18 @@ ROM_SYSTEMS = {
         "emus": ("dev.eden.eden_emulator", "dev.eden.eden_emulator.redfox", "dev.legacy.eden_emulator",
                  "com.miHoYo.Yuanshen"),
         "activity": "",   # se busca sola: *.activities.EmulationActivity
-        "libretro": "https://thumbnails.libretro.com/Nintendo%20-%20Nintendo%20Switch/Named_Boxarts/",
+        "libretro": "",   # libretro no tiene caratulas de Switch: se usa nsw_icons.py (ver _nsw_cover_bytes)
     },
+}
+ROM_SYSTEMS["ghb"] = {
+    "label": "GameHub", "prefix": "ghb.",
+    # archivos chicos cuyo contenido es el ID del juego (igual que la exportacion de BannerHub para Beacon / ES-DE)
+    "exts": (".txt", ".steam", ".iso"),
+    "skip": set(),
+    "emus": ("banner.hub", "banner.hub.lite", "gamehub.lite"),
+    "activity": "com.xj.landscape.launcher.ui.gamedetail.GameDetailActivity",
+    "verify": True,
+    "libretro": "",
 }
 PPSSPP_PACKAGES = ROM_SYSTEMS["psp"]["emus"]
 PPSSPP_ACTIVITY = ROM_SYSTEMS["psp"]["activity"]
@@ -539,6 +549,17 @@ def _find_emulation_activity(pkg):
     return ""
 
 
+def _has_activity(pkg, cls):
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        pm = PythonActivity.mActivity.getPackageManager()
+        info = pm.getPackageInfo(pkg, 1)   # GET_ACTIVITIES
+        return any(str(a.name) == cls for a in (info.activities or []))
+    except Exception:
+        return False
+
+
 def _emu_target(sysname):
     """(paquete, actividad) del emulador instalado para ese sistema, o (None, None)."""
     if sysname in _EMU_CACHE:
@@ -550,13 +571,20 @@ def _emu_target(sysname):
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         pm = PythonActivity.mActivity.getPackageManager()
-        for pkg in cfg["emus"]:
+        pkgs = list(cfg["emus"])
+        if sysname == "ghb":
+            ov = _get_app_config().get("ghub_package")
+            if ov:
+                pkgs.insert(0, ov)
+        for pkg in pkgs:
             try:
                 if pm.getLaunchIntentForPackage(pkg) is None:
                     continue
             except Exception:
                 continue
             act = cfg["activity"] or _find_emulation_activity(pkg)
+            if act and cfg.get("verify") and not _has_activity(pkg, act):
+                act = ""
             if act:
                 _EMU_CACHE[sysname] = (pkg, act)
                 return pkg, act
@@ -667,6 +695,27 @@ def _nsw_is_base_game(fname):
     return (not m) or m.group(1).upper().endswith("000")
 
 
+def _ghb_read_id(cr, DC, tree, doc_id, size):
+    """Los archivos de GameHub son chicos y adentro tienen solo el ID numerico del juego."""
+    try:
+        if size > 64:
+            return None
+        uri = DC.buildDocumentUriUsingTree(tree, doc_id)
+        pfd = cr.openFileDescriptor(uri, "r")
+        f = os.fdopen(pfd.detachFd(), "rb")
+        try:
+            raw = f.read(65)
+        finally:
+            f.close()
+        if len(raw) > 64:
+            return None
+        m = re.fullmatch(r"\s*(\d{1,12})\s*", raw.decode("utf-8-sig", "ignore"))
+        return m.group(1) if m else None
+    except Exception as e:
+        print(f"ghub id: {e}")
+        return None
+
+
 def scan_rom_folder(sysname, tree_uri, max_depth=5, limit=3000):
     """Busca juegos del sistema dentro de la carpeta elegida (y sus subcarpetas). -> (entradas, error)."""
     entries = []
@@ -684,7 +733,7 @@ def scan_rom_folder(sysname, tree_uri, max_depth=5, limit=3000):
     except Exception as e:
         return entries, f"init: {e}"
 
-    cols = ["document_id", "_display_name", "mime_type"]
+    cols = ["document_id", "_display_name", "mime_type", "_size"]
     DIR = "vnd.android.document/directory"
     stack = [(root_id, "", 0)]
     seen = set()
@@ -701,6 +750,10 @@ def scan_rom_folder(sysname, tree_uri, max_depth=5, limit=3000):
                 cid = str(cur.getString(0) or "")
                 nm = str(cur.getString(1) or "")
                 mt = str(cur.getString(2) or "")
+                try:
+                    fsize = int(cur.getLong(3) or 0)
+                except Exception:
+                    fsize = 0
                 if not cid or not nm:
                     continue
                 if mt == DIR:
@@ -709,8 +762,17 @@ def scan_rom_folder(sysname, tree_uri, max_depth=5, limit=3000):
                 elif nm.lower().endswith(cfg["exts"]) and cid not in seen:
                     if sysname == "nsw" and not _nsw_is_base_game(nm):
                         continue
+                    gid = None
+                    if sysname == "ghb":
+                        gid = _ghb_read_id(cr, DC, tree, cid, fsize)
+                        if not gid:
+                            continue
                     seen.add(cid)
-                    entries.append(_make_rom_entry(sysname, tree_uri, cid, nm, dname))
+                    ent = _make_rom_entry(sysname, tree_uri, cid, nm, dname)
+                    if gid:
+                        ent["ghb_id"] = gid
+                        ent["ghb_kind"] = "steam" if nm.lower().endswith(".steam") else "local"
+                    entries.append(ent)
         except Exception as e:
             err = str(e)
         finally:
@@ -736,6 +798,30 @@ def _psp_real_path(tree_uri, doc_id):
         return ""
 
 
+def _launch_ghub(data, pkg, act, name):
+    """GameHub Lite / BannerHub: <paquete>.LAUNCH_GAME + localGameId o steamAppId + autoStartGame."""
+    gid = str(data.get("ghb_id") or "")
+    if not gid:
+        return False
+    extra = "steamAppId" if data.get("ghb_kind") == "steam" else "localGameId"
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        ComponentName = autoclass("android.content.ComponentName")
+        intent = Intent(pkg + ".LAUNCH_GAME")
+        intent.setComponent(ComponentName(pkg, act))
+        intent.putExtra(extra, gid)
+        intent.putExtra("autoStartGame", True)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        PythonActivity.mActivity.startActivity(intent)
+        set_running_game(pkg, name)
+        return True
+    except Exception as e:
+        print(f"GameHub fallo: {e}")
+        return False
+
+
 def launch_rom(data):
     """Abre el juego directo en su emulador (PPSSPP o Eden). Devuelve True si se mando el pedido."""
     info = _rom_info(data)
@@ -747,6 +833,8 @@ def launch_rom(data):
         print(f"No hay emulador instalado para {sysname}")
         return False
     name = data.get("name", "")
+    if sysname == "ghb":
+        return _launch_ghub(data, pkg, act, name)
     # Plan A: URI del documento con permiso de lectura temporal para el emulador
     actions = ["android.intent.action.VIEW"]
     if sysname == "nsw":
@@ -812,25 +900,6 @@ def _psp_log(msg):
         pass
 
 
-def _compose_square(tex, size=256):
-    """Mete la imagen entera, centrada, en un cuadrado oscuro (las tarjetas son cuadradas)."""
-    from kivy.graphics import Fbo, Rectangle as _R, Color as _C
-    fbo = Fbo(size=(size, size))
-    with fbo:
-        _C(0.063, 0.078, 0.125, 1)
-        _R(size=(size, size))
-        _C(1, 1, 1, 1)
-        w, h = tex.size
-        sc = min(size / float(w), size / float(h))
-        dw, dh = w * sc, h * sc
-        _R(texture=tex, pos=((size - dw) / 2.0, (size - dh) / 2.0), size=(dw, dh))
-    fbo.draw()
-    out = fbo.texture
-    out.min_filter = "linear"
-    out.mag_filter = "linear"
-    return out, fbo
-
-
 def _psp_prepare(dt=0):
     """Carga las carátulas guardadas como texturas (en el hilo de Kivy)."""
     _PSP_PREP["v"] = False
@@ -849,8 +918,13 @@ def _psp_prepare(dt=0):
                 ext = "png" if data[:4] == b"\x89PNG" else "jpg"
                 from io import BytesIO
                 tex = CoreImage(BytesIO(data), ext=ext).texture
-                out, fbo = _compose_square(tex)
-                _PSP_COVER_TEX[key] = (out, fbo)
+                w, h = tex.size
+                if w != h:
+                    side = min(w, h)   # recorte centrado: la imagen llena todo el cuadrado del icono
+                    sub = tex.get_region((w - side) // 2, (h - side) // 2, side, side)
+                else:
+                    sub = tex
+                _PSP_COVER_TEX[key] = (sub, tex)
                 _PSP_COVER_NONE.discard(key)
                 new += 1
             except Exception as e:
@@ -939,7 +1013,8 @@ def _pbp_read_icon(f):
 
 
 def _cover_key(name):
-    t = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii").lower()
+    t = re.sub(r"[\u2122\u00ae\u00a9]", "", str(name or ""))
+    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode("ascii").lower()
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", t)
     return re.sub(r"[^a-z0-9]+", "", t)
 
@@ -990,7 +1065,7 @@ def _psp_online(pending, cdir):
     made = 0
     for name, cfg in ROM_SYSTEMS.items():
         group = [e for e in pending if str(e.get("pkg", "")).startswith(cfg["prefix"])]
-        if group:
+        if group and cfg.get("libretro"):
             made += _online_one(group, cdir, cfg["libretro"], name)
     return made
 
@@ -1023,6 +1098,100 @@ def _online_one(pending, cdir, url, tag):
     return made
 
 
+# ── Carátulas de Switch: índice Title ID -> icono del CDN de Nintendo (archivo nsw_icons.py) ──
+_NSW_DB = {"v": None}
+
+
+def _nsw_db():
+    """({TITLEID: (nombre, hash)}, {clave_de_nombre: TITLEID}). Vacío si falta nsw_icons.py."""
+    if _NSW_DB["v"] is not None:
+        return _NSW_DB["v"]
+    by_id, by_name = {}, {}
+    try:
+        import base64, zlib, struct
+        import nsw_icons
+        raw = zlib.decompress(base64.b64decode(nsw_icons.DATA))
+        pos = 0
+        while pos + 42 <= len(raw):
+            tid = raw[pos:pos + 8].hex().upper()
+            hh = raw[pos + 8:pos + 40].hex()
+            (n,) = struct.unpack("<H", raw[pos + 40:pos + 42])
+            nm = raw[pos + 42:pos + 42 + n].decode("utf-8", "ignore")
+            pos += 42 + n
+            by_id[tid] = (nm, hh)
+            by_name.setdefault(_cover_key(nm), tid)
+    except Exception as e:
+        _psp_log(f"nsw_icons.py: {e}")
+    _NSW_DB["v"] = (by_id, by_name)
+    return _NSW_DB["v"]
+
+
+def _nsw_titleid_from_pfs0(f):
+    """Title ID leyendo el encabezado de un .nsp (el nombre del .tik es el Rights ID)."""
+    f.seek(0)
+    head = f.read(16)
+    if len(head) < 16 or head[:4] != b"PFS0":
+        return None
+    nfiles = int.from_bytes(head[4:8], "little")
+    strsz = int.from_bytes(head[8:12], "little")
+    if not (0 < nfiles <= 4096) or strsz > 0x40000:
+        return None
+    ent = f.read(nfiles * 0x18)
+    tab = f.read(strsz)
+    for i in range(nfiles):
+        so = int.from_bytes(ent[i * 0x18 + 16:i * 0x18 + 20], "little")
+        end = tab.find(b"\0", so)
+        nm = tab[so:end if end >= 0 else len(tab)].decode("ascii", "ignore")
+        m = re.fullmatch(r"([0-9a-fA-F]{32})\.tik", nm)
+        if m:
+            return m.group(1)[:16].upper()
+    return None
+
+
+def _nsw_cover_bytes(e, cr, Uri, DC):
+    """Bytes de la carátula (jpg) de un juego de Switch, o None si no está en el índice.
+    Lanza excepción si falla la red (así se reintenta la próxima vez)."""
+    by_id, by_name = _nsw_db()
+    if not by_id:
+        return None
+    fname = str(e.get("nsw_file", ""))
+    tid = None
+    m = re.search(r"\[([0-9A-Fa-f]{16})\]", fname)
+    if m:
+        tid = m.group(1).upper()
+    if (not tid or tid not in by_id) and cr is not None and fname.lower().endswith(".nsp"):
+        try:
+            uri = DC.buildDocumentUriUsingTree(Uri.parse(e["nsw_tree"]), e["nsw_doc"])
+            pfd = cr.openFileDescriptor(uri, "r")
+            f = os.fdopen(pfd.detachFd(), "rb")
+            try:
+                t2 = _nsw_titleid_from_pfs0(f)
+            finally:
+                f.close()
+            if t2:
+                tid = t2
+        except Exception as ex:
+            _psp_log(f"nsp header {fname}: {ex}")
+    rec = by_id.get(tid) if tid else None
+    if rec is None:
+        key = _cover_key(e.get("name"))
+        t = by_name.get(key)
+        if t is None and key:
+            import difflib
+            close = difflib.get_close_matches(key, list(by_name.keys()), n=1, cutoff=0.9)
+            t = by_name[close[0]] if close else None
+        rec = by_id.get(t) if t else None
+    if rec is None:
+        return None
+    url = "https://img-eshop.cdn.nintendo.net/i/%s.jpg" % rec[1]
+    req = urllib.request.Request(url, headers={"User-Agent": "NXDeck"})
+    with urllib.request.urlopen(req, timeout=25, context=_ssl_context()) as r:
+        data = r.read(4 * 1024 * 1024)
+    if data[:2] == b"\xff\xd8" or data[:4] == b"\x89PNG":
+        return data
+    return None
+
+
 def fetch_psp_covers_async(entries=None, on_done=None, force=False):
     """Busca las carátulas en segundo plano. entries=None -> los juegos PSP ya importados.
     force=True borra las marcas de 'no encontrada' y vuelve a probar.
@@ -1031,7 +1200,7 @@ def fetch_psp_covers_async(entries=None, on_done=None, force=False):
         return
     if entries is None:
         entries = [x for x in (_get_app_config().get("imported_apps") or []) if _rom_info(x)]
-    entries = [e for e in entries if _rom_info(e)]
+    entries = [e for e in entries if _rom_info(e) and _rom_info(e)[0] != "ghb"]
     if not entries:
         return
     cdir = _psp_cover_dir()
@@ -1082,6 +1251,16 @@ def fetch_psp_covers_async(entries=None, on_done=None, force=False):
                             data = None
                     except Exception as ex:
                         _psp_log(f"local {e.get('name')}: {ex}")
+                if data is None and e.get("nsw_doc"):
+                    try:
+                        data = _nsw_cover_bytes(e, cr, Uri, DC)
+                        if not data:
+                            open(base + ".miss2", "w").close()   # no esta en el indice
+                            _psp_log(f"sin caratula de Switch: {e.get('name')}")
+                            continue
+                    except Exception as ex:
+                        _psp_log(f"switch {e.get('name')}: {ex}")   # sin red: se reintenta despues
+                        continue
                 if data:
                     with open(base + ".img", "wb") as f:
                         f.write(data)
@@ -6982,8 +7161,8 @@ class ImportAppsScreen(Screen):
         self._selected_idx = 0
         self._rows = []
         self._scan_id = 0
-        self._found = {"psp": 0, "nsw": 0}
-        self._nfold = {"psp": 0, "nsw": 0}
+        self._found = {"psp": 0, "nsw": 0, "ghb": 0}
+        self._nfold = {"psp": 0, "nsw": 0, "ghb": 0}
         self._build()
         Window.bind(on_key_down=self._key, on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat)
 
@@ -7048,9 +7227,9 @@ class ImportAppsScreen(Screen):
                          spacing=dp(8), pos_hint={"center_x": 0.5}, y=dp(64))
         for text, col, fn in (
             ("Carpeta PSP", (0.45, 0.32, 0.80, 1), lambda *a: self._pick_rom("psp")),
-            ("Todos PSP", (0.30, 0.30, 0.36, 1), lambda *a: self._add_all_roms("psp")),
             ("Carpeta Switch", (0.80, 0.20, 0.25, 1), lambda *a: self._pick_rom("nsw")),
-            ("Todos Switch", (0.30, 0.30, 0.36, 1), lambda *a: self._add_all_roms("nsw")),
+            ("Carpeta GameHub", (0.16, 0.52, 0.34, 1), lambda *a: self._pick_rom("ghb")),
+            ("Añadir todos", (0.30, 0.30, 0.36, 1), lambda *a: self._add_all_roms(None)),
         ):
             bt = Button(text=text, background_normal="", background_color=col, color=WHITE, bold=True,
                         font_size=dp(14))
@@ -7100,7 +7279,7 @@ class ImportAppsScreen(Screen):
                 else:
                     apps, diag = scan_installed_apps()
                     have = {a["pkg"] for a in apps}
-                    for sysname in ("psp", "nsw"):
+                    for sysname in ("psp", "nsw", "ghb"):
                         folders = list(_get_app_config().get(sysname + "_folders") or [])
                         found = 0
                         for tree in folders:
@@ -7137,7 +7316,8 @@ class ImportAppsScreen(Screen):
         self._selected_idx = 0
         if apps:
             psp_note = ""
-            for sysname, exts in (("psp", ".iso .cso .zso .pbp .chd"), ("nsw", ".nsp .xci")):
+            for sysname, exts in (("psp", ".iso .cso .zso .pbp .chd"), ("nsw", ".nsp .xci"),
+                                  ("ghb", "archivos .txt/.steam/.iso con el ID adentro")):
                 if self._nfold[sysname]:
                     lab = ROM_SYSTEMS[sysname]["label"]
                     psp_note += (f" Juegos de {lab}: {self._found[sysname]}." if self._found[sysname] else
@@ -7284,7 +7464,7 @@ class ImportAppsScreen(Screen):
         play_sound("moverse entre tarjetas.wav")
         lab = ROM_SYSTEMS[sysname]["label"]
         if not is_pc_mode() and not _emu_target(sysname)[0]:
-            emu = "PPSSPP" if sysname == "psp" else "Eden"
+            emu = {"psp": "PPSSPP", "nsw": "Eden", "ghb": "GameHub Lite / BannerHub"}[sysname]
             self._info.text = f"{emu} no está instalado: sin él no se pueden lanzar juegos de {lab} (igual podés importarlos)."
         else:
             self._info.text = f"Elegí la carpeta donde tenés tus juegos de {lab}"
@@ -7310,14 +7490,13 @@ class ImportAppsScreen(Screen):
         self._pkg_input.text = ""
         self._scan_apps()
 
-    def _add_all_roms(self, sysname):
-        """Suma al menú todos los juegos de ese sistema que se ven en la lista (respeta el buscador)."""
-        lab = ROM_SYSTEMS[sysname]["label"]
-        items = [a for a in self._view if a.get(sysname + "_doc")]
+    def _add_all_roms(self, sysname=None):
+        """Suma al menú todos los juegos (PSP / Switch / GameHub) que se ven en la lista; respeta el buscador."""
+        items = [a for a in self._view if _rom_info(a) and (sysname is None or _rom_info(a)[0] == sysname)]
         app = App.get_running_app()
         if not items or not app:
             play_sound("Error.wav")
-            self._info.text = f"No hay juegos de {lab} en la lista. Elegí una carpeta con \"Carpeta {lab}\"."
+            self._info.text = "No hay juegos en la lista. Elegí una carpeta con \"Carpeta PSP\", \"Switch\" o \"GameHub\"."
             return
         imported = list(app.config_data.get("imported_apps") or [])
         have = {_pkg_base(x.get("pkg")) for x in imported}
@@ -7332,7 +7511,7 @@ class ImportAppsScreen(Screen):
         app.save_config()
         reload_home_screens(self.manager)
         self._populate()
-        self._info.text = (f"{n} juego(s) de {lab} añadidos al menú (están en Todas las apps)" if n
+        self._info.text = (f"{n} juego(s) añadidos al menú (están en Todas las apps)" if n
                            else "Esos juegos ya estaban en el menú")
 
     def _add_manual(self):
@@ -7410,6 +7589,8 @@ class ImportAppsScreen(Screen):
             self._pick_rom("psp")
         elif buttonid == 5:
             self._pick_rom("nsw")
+        elif buttonid == 4:
+            self._pick_rom("ghb")
         elif buttonid == 11:
             self._move(-1)
         elif buttonid == 12:
@@ -9181,6 +9362,7 @@ class SwitchLauncherApp(App):
             "auto_update_check": True,
             "psp_folders": [],
             "nsw_folders": [],
+            "ghb_folders": [],
             "launcher_theme": "switch",
             "xmb_style": "ps3",
             "xmb_color": "auto",
